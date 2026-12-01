@@ -307,6 +307,7 @@ async function runReview() {
         const decoder = new TextDecoder();
         let sseBuffer = '';
         let streamedContent = '';
+        let finishReason = null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -321,7 +322,11 @@ async function runReview() {
             if (payload === '[DONE]') continue;
             try {
               const chunk = JSON.parse(payload);
-              const delta = chunk?.choices?.[0]?.delta?.content;
+              const choice = chunk?.choices?.[0];
+              if (choice?.finish_reason) {
+                finishReason = choice.finish_reason;
+              }
+              const delta = choice?.delta?.content;
               if (typeof delta === 'string') {
                 streamedContent += delta;
               }
@@ -330,7 +335,14 @@ async function runReview() {
             }
           }
         }
-        reviewBody = streamedContent.trim() || null;
+        const trimmedContent = streamedContent.trim();
+        if (finishReason === 'length' && !extractVerdict(trimmedContent).verdict) {
+          console.warn(`Nemotron stream on ${modelName} truncated (finish_reason=length) before Verdict line; retrying/falling back.`);
+          lastError = 'Stream truncated by max_tokens limit before Verdict';
+          reviewBody = null;
+          continue;
+        }
+        reviewBody = trimmedContent || null;
         if (reviewBody) break;
       } catch (err) {
         console.warn(`Nemotron request on ${modelName} attempt ${attempt} failed:`, err.message || err);
