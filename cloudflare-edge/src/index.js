@@ -392,6 +392,11 @@ export class TarsSession extends DurableObject {
   }
 
   async webSocketMessage(ws, message) {
+    const rawSize = typeof message === "string" ? message.length : (message?.byteLength || 0);
+    if (rawSize > MAX_AUDIO_B64_CHARS + 2 * 1024 * 1024) {
+      ws.send(JSON.stringify({ type: "error", error: "payload_too_large" }));
+      return;
+    }
     let msg = null;
     try {
       const raw = typeof message === "string" ? message : new TextDecoder().decode(message);

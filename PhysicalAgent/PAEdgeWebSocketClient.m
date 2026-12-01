@@ -479,7 +479,10 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 
 - (void)stream:(NSStream *)aStream handleEvent:(NSStreamEvent)eventCode {
     @autoreleasepool {
-        NSUInteger streamGen = _activeStreamGen;
+        NSUInteger streamGen = 0;
+        @synchronized(self) {
+            streamGen = _activeStreamGen;
+        }
         switch (eventCode) {
             case NSStreamEventHasSpaceAvailable:
                 if (aStream == _outputStream) {

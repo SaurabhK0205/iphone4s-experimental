@@ -1548,7 +1548,11 @@ static volatile int32_t s_activeProximityGen = 0;
     NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
     NSString *edgeToken = [edgePrefs objectForKey:@"edge_token"];
     if (![edgeToken isKindOfClass:[NSString class]]) edgeToken = nil;
-    [self connectEdgeURL:@"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary" token:edgeToken];
+    NSString *edgeURL = [edgePrefs objectForKey:@"edge_url"];
+    if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
+        edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
+    }
+    [self connectEdgeURL:edgeURL token:edgeToken];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleAppDidEnterBackground:)
                                                  name:UIApplicationDidEnterBackgroundNotification
