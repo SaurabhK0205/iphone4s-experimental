@@ -270,8 +270,7 @@ async function thinkCloudflareAI(env, systemPrompt, history, transcript, frontIm
 
 async function thinkOpenRouter(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.OPENROUTER_API_KEY) throw new Error("OPENROUTER_API_KEY missing");
-  const hasVision = Boolean(frontImageB64 || backImageB64);
-  const model = hasVision ? "openrouter/free" : "nvidia/nemotron-3.5-lightning:free";
+  const model = "openrouter/free";
   const body = {
     model,
     messages: buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64),
