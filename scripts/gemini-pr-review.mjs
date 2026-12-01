@@ -165,7 +165,7 @@ Audit this pull request diff across CI/CD workflows, Node.js scripts, Python too
 
 REPOSITORY ARCHITECTURE CONTEXT:
 - Fork PR Protection: Untrusted fork PRs use 'pull_request_target' strictly gated by maintainer authorization ('safe-to-test' label) and check out the repository's trusted 'base.ref', treating the fork diff purely as data. This is the required secure design.
-- Multi-Model Audit Sequencing: 'nemotron_review' declares 'needs: gemini_review' with 'if: always() && !cancelled() && (...)' to run sequentially after Gemini to eliminate concurrent API comment collisions, while ensuring Nemotron audits even if Gemini requests changes.
+- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel as independent mandatory gates so large PRs get faster feedback without sequential bottlenecks.
 - Comment Gating: 'issue_comment' triggers verify maintainer status ('OWNER', 'MEMBER', 'COLLABORATOR') before invoking actions.
 - Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
 
@@ -190,7 +190,7 @@ AUDIT CHECKLIST & SEVERITY RULES:
 
 4. REPOSITORY & TOOLCHAIN STANDARDS:
    - Python Virtual Environment: Python scripts must run within '.venv' and verify virtual environment isolation.
-   - Zero AI Slop: Reject any em-dash characters in newly added or modified content (lines starting with '+'). Ignore removed lines (lines starting with '-') since they represent deleted code/text being fixed. Reject conversational fluff, apologies, and sycophantic praise.
+   - Zero AI Slop: Reject ONLY literal Unicode em-dash (U+2014) or en-dash (U+2013) characters in newly added or modified content (lines starting with '+'). Standard ASCII hyphens (-) and the English word "em-dash" or Unicode escape sequences are NOT violations. Ignore removed lines (lines starting with '-') since they represent deleted code/text being fixed. Reject conversational fluff, apologies, and sycophantic praise.
 
 DECISION PROTOCOL:
 - If genuine bugs, security flaws, unhandled edge cases, or em-dash violations are found:
