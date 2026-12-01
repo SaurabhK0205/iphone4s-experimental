@@ -275,7 +275,7 @@ async function runReview() {
             'Authorization': `Bearer ${NVIDIA_API_KEY}`,
             'Content-Type': 'application/json'
           },
-          signal: AbortSignal.timeout(120000),
+          signal: AbortSignal.timeout(240000),
           body: JSON.stringify({
             model: modelName,
             messages: [
