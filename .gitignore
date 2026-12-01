@@ -46,3 +46,7 @@ ARCHITECTURE_REFERENCE.md
 
 # Research repositories
 research_repos/
+
+# Cloudflare Wrangler local state
+.wrangler/
+cloudflare-edge/.wrangler/
