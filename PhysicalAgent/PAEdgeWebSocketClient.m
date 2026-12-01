@@ -213,24 +213,25 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 }
 
 - (void)networkThreadEntry:(NSDictionary *)initialParams {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
-    [runLoop addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
+    @autoreleasepool {
+        NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
+        [runLoop addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
 
-    [self openStreamsWithParams:initialParams];
-
-    while (YES) {
-        BOOL keepRunning = NO;
-        @synchronized(self) {
-            keepRunning = _shouldReconnect || (_inputStream != nil) || (_outputStream != nil);
+        @autoreleasepool {
+            [self openStreamsWithParams:initialParams];
         }
-        if (!keepRunning) break;
-        NSAutoreleasePool *loopPool = [[NSAutoreleasePool alloc] init];
-        [runLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
-        [loopPool drain];
-    }
 
-    [pool drain];
+        while (YES) {
+            BOOL keepRunning = NO;
+            @synchronized(self) {
+                keepRunning = _shouldReconnect || (_inputStream != nil) || (_outputStream != nil);
+            }
+            if (!keepRunning) break;
+            @autoreleasepool {
+                [runLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+            }
+        }
+    }
 }
 
 - (void)cancelAndTeardownOnNetworkThread {
@@ -463,44 +464,46 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 }
 
 - (void)stream:(NSStream *)aStream handleEvent:(NSStreamEvent)eventCode {
-    NSUInteger streamGen = _activeStreamGen;
-    switch (eventCode) {
-        case NSStreamEventHasSpaceAvailable:
-            if (aStream == _outputStream) {
-                [self flushWriteBuffer];
-            }
-            break;
-
-        case NSStreamEventHasBytesAvailable:
-            if (aStream == _inputStream) {
-                uint8_t buf[4096];
-                NSInteger bytesRead = [_inputStream read:buf maxLength:sizeof(buf)];
-                if (bytesRead > 0) {
-                    NSUInteger maxAllowed = _handshakeComplete ? (kPAMaxFramePayloadBytes + 64) : kPAMaxHandshakeHeaderBytes;
-                    if ([_readBuffer length] + (NSUInteger)bytesRead > maxAllowed) {
-                        [self handleDisconnectWithMessage:@"read_buffer_limit_exceeded" forGeneration:streamGen];
-                        return;
-                    }
-                    [_readBuffer appendBytes:buf length:(NSUInteger)bytesRead];
-                    [self processReadBufferForGeneration:streamGen];
-                } else if (bytesRead == 0) {
-                    [self handleDisconnectWithMessage:@"eof" forGeneration:streamGen];
+    @autoreleasepool {
+        NSUInteger streamGen = _activeStreamGen;
+        switch (eventCode) {
+            case NSStreamEventHasSpaceAvailable:
+                if (aStream == _outputStream) {
+                    [self flushWriteBuffer];
                 }
+                break;
+
+            case NSStreamEventHasBytesAvailable:
+                if (aStream == _inputStream) {
+                    uint8_t buf[4096];
+                    NSInteger bytesRead = [_inputStream read:buf maxLength:sizeof(buf)];
+                    if (bytesRead > 0) {
+                        NSUInteger maxAllowed = _handshakeComplete ? (kPAMaxFramePayloadBytes + 64) : kPAMaxHandshakeHeaderBytes;
+                        if ([_readBuffer length] + (NSUInteger)bytesRead > maxAllowed) {
+                            [self handleDisconnectWithMessage:@"read_buffer_limit_exceeded" forGeneration:streamGen];
+                            return;
+                        }
+                        [_readBuffer appendBytes:buf length:(NSUInteger)bytesRead];
+                        [self processReadBufferForGeneration:streamGen];
+                    } else if (bytesRead == 0) {
+                        [self handleDisconnectWithMessage:@"eof" forGeneration:streamGen];
+                    }
+                }
+                break;
+
+            case NSStreamEventErrorOccurred: {
+                NSError *err = [aStream streamError];
+                [self handleDisconnectWithMessage:(err ? [err localizedDescription] : @"stream_error") forGeneration:streamGen];
+                break;
             }
-            break;
 
-        case NSStreamEventErrorOccurred: {
-            NSError *err = [aStream streamError];
-            [self handleDisconnectWithMessage:(err ? [err localizedDescription] : @"stream_error") forGeneration:streamGen];
-            break;
+            case NSStreamEventEndEncountered:
+                [self handleDisconnectWithMessage:@"stream_ended" forGeneration:streamGen];
+                break;
+
+            default:
+                break;
         }
-
-        case NSStreamEventEndEncountered:
-            [self handleDisconnectWithMessage:@"stream_ended" forGeneration:streamGen];
-            break;
-
-        default:
-            break;
     }
 }
 
@@ -633,6 +636,10 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         } else if (opcode == 0x1 || opcode == 0x0) {
             NSData *completePayload = nil;
             if (opcode == 0x1) {
+                if (_fragmentOpcode != 0) {
+                    [self handleDisconnectWithMessage:@"protocol_error_interleaved_frame" forGeneration:streamGen];
+                    return;
+                }
                 if (fin) {
                     [_fragmentBuffer setLength:0];
                     _fragmentOpcode = 0;
@@ -642,7 +649,12 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
                     [_fragmentBuffer appendData:payload];
                     _fragmentOpcode = 0x1;
                 }
-            } else if (_fragmentOpcode == 0x1) {
+            } else {
+                // opcode == 0x0 continuation frame per RFC 6455 section 5.4
+                if (_fragmentOpcode != 0x1) {
+                    [self handleDisconnectWithMessage:@"protocol_error_unexpected_continuation" forGeneration:streamGen];
+                    return;
+                }
                 if ([_fragmentBuffer length] + [payload length] > kPAMaxFramePayloadBytes) {
                     [self handleDisconnectWithMessage:@"fragmented_message_too_large" forGeneration:streamGen];
                     return;

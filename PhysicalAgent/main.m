@@ -4629,18 +4629,24 @@ static void *SocketServerThread(void *arg) {
                         if (!text || ![text isKindOfClass:[NSString class]] || [text length] == 0) {
                             [response setObject:@"invalid_parameter" forKey:@"error"];
                         } else {
-                            __block BOOL sent = NO;
-                            dispatch_sync(dispatch_get_main_queue(), ^{
-                                if (g_viewController) {
-                                    sent = [g_viewController sendEdgeTurnText:text withVision:withVision camera:cam];
+                            handledAsynchronously = YES;
+                            NSString *textCopy = [[text copy] autorelease];
+                            NSString *camCopy = [[cam copy] autorelease];
+                            [ctx retain];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NSMutableDictionary *resp = [NSMutableDictionary dictionary];
+                                if (g_viewController && [g_viewController sendEdgeTurnText:textCopy withVision:withVision camera:camCopy]) {
+                                    [resp setObject:@"ok" forKey:@"status"];
+                                } else {
+                                    [resp setObject:@"failed" forKey:@"status"];
+                                    [resp setObject:@"edge_not_connected" forKey:@"error"];
                                 }
+                                NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                    SafeSendAndClose(ctx, data);
+                                    [ctx release];
+                                });
                             });
-                            if (sent) {
-                                [response setObject:@"ok" forKey:@"status"];
-                            } else {
-                                [response setObject:@"failed" forKey:@"status"];
-                                [response setObject:@"edge_not_connected" forKey:@"error"];
-                            }
                         }
                     } else if ([command isEqualToString:@"telemetry"]) {
                         [response setObject:@"ok" forKey:@"status"];

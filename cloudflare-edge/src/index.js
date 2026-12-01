@@ -350,9 +350,7 @@ function isAuthorized(request, env) {
   const expected = typeof env.TARS_EDGE_TOKEN === "string" ? env.TARS_EDGE_TOKEN.trim() : "";
   if (!expected) return false;
   const authHeader = request.headers.get("Authorization") || "";
-  if (authHeader === `Bearer ${expected}`) return true;
-  const url = new URL(request.url);
-  return url.searchParams.get("token") === expected;
+  return authHeader === `Bearer ${expected}`;
 }
 
 export class TarsSession extends DurableObject {
