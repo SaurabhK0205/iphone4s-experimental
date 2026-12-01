@@ -19,6 +19,7 @@
 - (void)connectToURL:(NSString *)urlString token:(NSString *)token;
 - (void)disconnect;
 - (BOOL)sendJSON:(NSDictionary *)jsonObject;
+- (NSDictionary *)statusSnapshot;
 - (NSString *)base64EncodeData:(NSData *)data;
 
 @end

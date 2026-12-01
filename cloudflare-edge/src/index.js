@@ -25,9 +25,12 @@ function clampPercent(val, fallback) {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function stripEmDashes(text) {
+function rejectEmDashes(text) {
   if (typeof text !== "string") return "";
-  return text.replace(/[\u2014\u2013]/g, " - ");
+  if (/[\u2014\u2013]/.test(text)) {
+    throw new Error("Model output contained banned em-dash character");
+  }
+  return text;
 }
 
 function jsonResponse(payload, status = 200) {
@@ -88,7 +91,7 @@ function normalizeTarsAction(rawText) {
     throw new Error("Malformed JSON action from model");
   }
 
-  const speech = stripEmDashes(typeof parsed.speech === "string" ? parsed.speech.trim() : "");
+  const speech = rejectEmDashes(typeof parsed.speech === "string" ? parsed.speech.trim() : "");
   if (!speech) {
     throw new Error("Empty speech field in model action");
   }
@@ -189,14 +192,16 @@ function buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, b
 async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.GROQ_API_KEY) throw new Error("GROQ_API_KEY missing");
   const hasVision = Boolean(frontImageB64 || backImageB64);
-  const model = hasVision ? "meta-llama/llama-4-scout-17b-16e-instruct" : "openai/gpt-oss-120b";
+  const model = hasVision ? "qwen/qwen3.8-27b" : "openai/gpt-oss-120b";
   const body = {
     model,
     messages: buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64),
     temperature: 0.6,
     max_tokens: 320,
-    response_format: { type: "json_object" },
   };
+  if (!hasVision) {
+    body.response_format = { type: "json_object" };
+  }
   const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -240,7 +245,8 @@ async function thinkCloudflareAI(env, systemPrompt, history, transcript, frontIm
 
 async function thinkOpenRouter(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.OPENROUTER_API_KEY) throw new Error("OPENROUTER_API_KEY missing");
-  const model = "nvidia/nemotron-3.5-lightning:free";
+  const hasVision = Boolean(frontImageB64 || backImageB64);
+  const model = hasVision ? "openrouter/free" : "nvidia/nemotron-3.5-lightning:free";
   const body = {
     model,
     messages: buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64),
@@ -268,7 +274,7 @@ async function thinkOpenRouter(env, systemPrompt, history, transcript, frontImag
 
 async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY missing");
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
   const contents = [];
   for (const item of history) {
     if (item && (item.role === "user" || item.role === "assistant") && typeof item.content === "string") {
@@ -289,7 +295,10 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
 
   const resp = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": env.GEMINI_API_KEY,
+    },
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemPrompt }] },
       contents,
@@ -339,7 +348,7 @@ async function savePersonality(env, updates) {
 
 function isAuthorized(request, env) {
   const expected = typeof env.TARS_EDGE_TOKEN === "string" ? env.TARS_EDGE_TOKEN.trim() : "";
-  if (!expected) return true;
+  if (!expected) return false;
   const authHeader = request.headers.get("Authorization") || "";
   if (authHeader === `Bearer ${expected}`) return true;
   const url = new URL(request.url);
@@ -407,6 +416,8 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "clear_history") {
+      const epoch = ((await this.ctx.storage.get("history_epoch")) || 0) + 1;
+      await this.ctx.storage.put("history_epoch", epoch);
       await this.ctx.storage.delete("history");
       ws.send(JSON.stringify({ type: "history_cleared" }));
       return;
@@ -414,6 +425,7 @@ export class TarsSession extends DurableObject {
 
     if (msgType === "turn") {
       try {
+        const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
         let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
         const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
         const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
@@ -479,12 +491,15 @@ export class TarsSession extends DurableObject {
           return;
         }
 
-        const nextHistory = [
-          ...history,
-          { role: "user", content: transcript },
-          { role: "assistant", content: result.action.speech },
-        ].slice(-MAX_HISTORY_TURNS);
-        await this.ctx.storage.put("history", nextHistory);
+        const currentEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
+        if (currentEpoch === startEpoch) {
+          const nextHistory = [
+            ...history,
+            { role: "user", content: transcript },
+            { role: "assistant", content: result.action.speech },
+          ].slice(-MAX_HISTORY_TURNS);
+          await this.ctx.storage.put("history", nextHistory);
+        }
 
         ws.send(
           JSON.stringify({

@@ -3,6 +3,10 @@
 #import <Security/Security.h>
 
 static NSString *const kPAEdgeWSDefaultGUID = @"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+static const NSUInteger kPAMaxHandshakeHeaderBytes = 16 * 1024;
+static const NSUInteger kPAMaxFramePayloadBytes = 4 * 1024 * 1024;
+static const NSUInteger kPAMaxWriteBufferBytes = 16 * 1024 * 1024;
+static const NSTimeInterval kPAUpgradeTimeoutSeconds = 10.0;
 
 static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -44,51 +48,83 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     NSThread *_networkThread;
     NSMutableData *_readBuffer;
     NSMutableData *_writeBuffer;
+    NSMutableData *_fragmentBuffer;
+    uint8_t _fragmentOpcode;
     BOOL _handshakeComplete;
     BOOL _isConnected;
     BOOL _shouldReconnect;
     NSInteger _reconnectAttempt;
+    NSUInteger _connectionGen;
+    NSUInteger _activeStreamGen;
+    NSDictionary *_activeConfig;
     NSString *_endpointURL;
-    NSString *_authToken;
     NSString *_expectedAcceptKey;
     NSString *_lastError;
-    NSString *_parsedHost;
-    NSInteger _parsedPort;
-    NSString *_parsedPath;
-    BOOL _useTLS;
 }
 @end
 
 @implementation PAEdgeWebSocketClient
 
 @synthesize delegate = _delegate;
-@synthesize isConnected = _isConnected;
-@synthesize endpointURL = _endpointURL;
-@synthesize lastError = _lastError;
 
 - (id)init {
     self = [super init];
     if (self) {
         _readBuffer = [[NSMutableData alloc] init];
         _writeBuffer = [[NSMutableData alloc] init];
+        _fragmentBuffer = [[NSMutableData alloc] init];
+        _fragmentOpcode = 0;
         _reconnectAttempt = 0;
+        _connectionGen = 0;
+        _activeStreamGen = 0;
     }
     return self;
 }
 
 - (void)dealloc {
-    _shouldReconnect = NO;
+    @synchronized(self) {
+        _shouldReconnect = NO;
+        _delegate = nil;
+        _connectionGen++;
+    }
     [self teardownStreamsOnCurrentThread];
     [_readBuffer release];
     [_writeBuffer release];
+    [_fragmentBuffer release];
+    [_activeConfig release];
     [_endpointURL release];
-    [_authToken release];
     [_expectedAcceptKey release];
     [_lastError release];
-    [_parsedHost release];
-    [_parsedPath release];
     [_networkThread release];
     [super dealloc];
+}
+
+- (BOOL)isConnected {
+    @synchronized(self) {
+        return _isConnected;
+    }
+}
+
+- (NSString *)endpointURL {
+    @synchronized(self) {
+        return [[_endpointURL copy] autorelease];
+    }
+}
+
+- (NSString *)lastError {
+    @synchronized(self) {
+        return [[_lastError copy] autorelease];
+    }
+}
+
+- (NSDictionary *)statusSnapshot {
+    @synchronized(self) {
+        return @{
+            @"connected": @(_isConnected),
+            @"endpoint": (_endpointURL ? [[_endpointURL copy] autorelease] : @""),
+            @"last_error": (_lastError ? [[_lastError copy] autorelease] : @"")
+        };
+    }
 }
 
 - (NSString *)base64EncodeData:(NSData *)data {
@@ -96,56 +132,70 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     return PABase64EncodeBytes((const uint8_t *)[data bytes], [data length]);
 }
 
-- (BOOL)parseURLString:(NSString *)urlString {
+- (NSDictionary *)parseConfigFromURLString:(NSString *)urlString token:(NSString *)token {
     NSURL *url = [NSURL URLWithString:urlString];
-    if (!url || ![url host]) return NO;
+    if (!url || ![url host]) return nil;
 
     NSString *scheme = [[url scheme] lowercaseString];
-    if ([scheme isEqualToString:@"wss"]) {
-        _useTLS = YES;
-        _parsedPort = [url port] ? [[url port] integerValue] : 443;
-    } else if ([scheme isEqualToString:@"ws"]) {
-        _useTLS = NO;
-        _parsedPort = [url port] ? [[url port] integerValue] : 80;
-    } else {
-        return NO;
+    if (![scheme isEqualToString:@"wss"]) {
+        // Require TLS (wss://) so bearer credentials and camera frames are never sent in cleartext
+        return nil;
     }
 
-    [_parsedHost release];
-    _parsedHost = [[url host] copy];
-
+    NSInteger port = [url port] ? [[url port] integerValue] : 443;
     NSString *path = [url path];
     if (!path || [path length] == 0) path = @"/";
     NSString *query = [url query];
     NSString *fullPath = (query && [query length] > 0) ? [NSString stringWithFormat:@"%@?%@", path, query] : path;
-    [_parsedPath release];
-    _parsedPath = [fullPath copy];
-    return YES;
+
+    NSMutableDictionary *cfg = [NSMutableDictionary dictionary];
+    [cfg setObject:[url host] forKey:@"host"];
+    [cfg setObject:@(port) forKey:@"port"];
+    [cfg setObject:fullPath forKey:@"path"];
+    [cfg setObject:urlString forKey:@"url"];
+    if (token && [token length] > 0) {
+        [cfg setObject:token forKey:@"token"];
+    }
+    return [[cfg copy] autorelease];
 }
 
 - (void)connectToURL:(NSString *)urlString token:(NSString *)token {
     if (!urlString || [urlString length] == 0) return;
 
-    @synchronized(self) {
-        _shouldReconnect = YES;
-        _reconnectAttempt = 0;
-        [_endpointURL release];
-        _endpointURL = [urlString copy];
-        [_authToken release];
-        _authToken = [token copy];
-        [_lastError release];
-        _lastError = nil;
+    NSDictionary *config = [self parseConfigFromURLString:urlString token:token];
 
-        if (![self parseURLString:urlString]) {
-            _lastError = [@"invalid_websocket_url" copy];
+    @synchronized(self) {
+        _connectionGen++;
+        NSUInteger gen = _connectionGen;
+
+        if (!config) {
+            _shouldReconnect = NO;
+            _isConnected = NO;
+            [_lastError release];
+            _lastError = [@"invalid_or_insecure_websocket_url" copy];
             return;
         }
 
+        _shouldReconnect = YES;
+        _reconnectAttempt = 0;
+        _isConnected = NO;
+        [_endpointURL release];
+        _endpointURL = [urlString copy];
+        [_lastError release];
+        _lastError = nil;
+        [_activeConfig release];
+        _activeConfig = [config retain];
+
+        NSDictionary *openParams = [NSDictionary dictionaryWithObjectsAndKeys:
+                                    config, @"config",
+                                    @(gen), @"gen",
+                                    nil];
+
         if (_networkThread && [_networkThread isExecuting]) {
-            [self performSelector:@selector(restartConnectionOnNetworkThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
+            [self performSelector:@selector(restartConnectionWithParams:) onThread:_networkThread withObject:openParams waitUntilDone:NO];
         } else {
             [_networkThread release];
-            _networkThread = [[NSThread alloc] initWithTarget:self selector:@selector(networkThreadEntry) object:nil];
+            _networkThread = [[NSThread alloc] initWithTarget:self selector:@selector(networkThreadEntry:) object:openParams];
             [_networkThread start];
         }
     }
@@ -155,20 +205,26 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     @synchronized(self) {
         _shouldReconnect = NO;
         _isConnected = NO;
+        _connectionGen++;
         if (_networkThread && [_networkThread isExecuting]) {
-            [self performSelector:@selector(teardownStreamsOnCurrentThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
+            [self performSelector:@selector(cancelAndTeardownOnNetworkThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
         }
     }
 }
 
-- (void)networkThreadEntry {
+- (void)networkThreadEntry:(NSDictionary *)initialParams {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
     [runLoop addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
 
-    [self openStreamsOnCurrentThread];
+    [self openStreamsWithParams:initialParams];
 
-    while (_shouldReconnect || _inputStream != nil || _outputStream != nil) {
+    while (YES) {
+        BOOL keepRunning = NO;
+        @synchronized(self) {
+            keepRunning = _shouldReconnect || (_inputStream != nil) || (_outputStream != nil);
+        }
+        if (!keepRunning) break;
         NSAutoreleasePool *loopPool = [[NSAutoreleasePool alloc] init];
         [runLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
         [loopPool drain];
@@ -177,9 +233,15 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     [pool drain];
 }
 
-- (void)restartConnectionOnNetworkThread {
+- (void)cancelAndTeardownOnNetworkThread {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self teardownStreamsOnCurrentThread];
-    [self openStreamsOnCurrentThread];
+}
+
+- (void)restartConnectionWithParams:(NSDictionary *)params {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self teardownStreamsOnCurrentThread];
+    [self openStreamsWithParams:params];
 }
 
 - (void)teardownStreamsOnCurrentThread {
@@ -197,32 +259,47 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         [_outputStream release];
         _outputStream = nil;
     }
-    _handshakeComplete = NO;
-    _isConnected = NO;
+    @synchronized(self) {
+        _handshakeComplete = NO;
+        _isConnected = NO;
+    }
     [_readBuffer setLength:0];
     [_writeBuffer setLength:0];
+    [_fragmentBuffer setLength:0];
+    _fragmentOpcode = 0;
 }
 
-- (void)openStreamsOnCurrentThread {
-    if (!_parsedHost) return;
+- (void)openStreamsWithParams:(NSDictionary *)params {
+    NSDictionary *config = [params objectForKey:@"config"];
+    NSNumber *genNum = [params objectForKey:@"gen"];
+    NSUInteger targetGen = genNum ? [genNum unsignedIntegerValue] : 0;
+
+    @synchronized(self) {
+        if (targetGen != _connectionGen || !_shouldReconnect || !config) {
+            return;
+        }
+        _activeStreamGen = targetGen;
+    }
+
+    NSString *host = [config objectForKey:@"host"];
+    NSInteger port = [[config objectForKey:@"port"] integerValue];
+    if (!host) return;
 
     CFReadStreamRef readStream = NULL;
     CFWriteStreamRef writeStream = NULL;
-    CFStreamCreatePairWithSocketToHost(NULL, (CFStringRef)_parsedHost, (UInt32)_parsedPort, &readStream, &writeStream);
+    CFStreamCreatePairWithSocketToHost(NULL, (CFStringRef)host, (UInt32)port, &readStream, &writeStream);
     if (!readStream || !writeStream) {
         if (readStream) CFRelease(readStream);
         if (writeStream) CFRelease(writeStream);
-        [self handleDisconnectWithMessage:@"stream_creation_failed"];
+        [self handleDisconnectWithMessage:@"stream_creation_failed" forGeneration:targetGen];
         return;
     }
 
     _inputStream = (NSInputStream *)readStream;
     _outputStream = (NSOutputStream *)writeStream;
 
-    if (_useTLS) {
-        [_inputStream setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
-        [_outputStream setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
-    }
+    [_inputStream setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
+    [_outputStream setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
 
     [_inputStream setDelegate:self];
     [_outputStream setDelegate:self];
@@ -231,10 +308,25 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 
     [_inputStream open];
     [_outputStream open];
-    [self enqueueHandshake];
+    [self enqueueHandshakeWithConfig:config];
+
+    [self performSelector:@selector(checkHandshakeTimeoutForGenNumber:) withObject:@(targetGen) afterDelay:kPAUpgradeTimeoutSeconds];
 }
 
-- (void)enqueueHandshake {
+- (void)checkHandshakeTimeoutForGenNumber:(NSNumber *)genNum {
+    NSUInteger gen = [genNum unsignedIntegerValue];
+    BOOL shouldFail = NO;
+    @synchronized(self) {
+        if (gen == _connectionGen && gen == _activeStreamGen && !_handshakeComplete && _inputStream != nil) {
+            shouldFail = YES;
+        }
+    }
+    if (shouldFail) {
+        [self handleDisconnectWithMessage:@"handshake_timeout" forGeneration:gen];
+    }
+}
+
+- (void)enqueueHandshakeWithConfig:(NSDictionary *)config {
     uint8_t keyBytes[16];
     if (SecRandomCopyBytes(kSecRandomDefault, sizeof(keyBytes), keyBytes) != 0) {
         for (int i = 0; i < 16; i++) keyBytes[i] = (uint8_t)(arc4random() & 0xFF);
@@ -248,6 +340,11 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     [_expectedAcceptKey release];
     _expectedAcceptKey = [PABase64EncodeBytes(sha1, CC_SHA1_DIGEST_LENGTH) copy];
 
+    NSString *path = [config objectForKey:@"path"];
+    NSString *host = [config objectForKey:@"host"];
+    NSInteger port = [[config objectForKey:@"port"] integerValue];
+    NSString *token = [config objectForKey:@"token"];
+
     NSMutableString *req = [NSMutableString stringWithFormat:
         @"GET %@ HTTP/1.1\r\n"
         @"Host: %@:%ld\r\n"
@@ -256,10 +353,10 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         @"Sec-WebSocket-Key: %@\r\n"
         @"Sec-WebSocket-Version: 13\r\n"
         @"User-Agent: TARS-PhysicalAgent-iOS6/1.0\r\n",
-        _parsedPath, _parsedHost, (long)_parsedPort, secKey];
+        path, host, (long)port, secKey];
 
-    if (_authToken && [_authToken length] > 0) {
-        [req appendFormat:@"Authorization: Bearer %@\r\n", _authToken];
+    if (token && [token length] > 0) {
+        [req appendFormat:@"Authorization: Bearer %@\r\n", token];
     }
     [req appendString:@"\r\n"];
 
@@ -269,15 +366,28 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 }
 
 - (void)flushWriteBuffer {
-    if (!_outputStream || ![_outputStream hasSpaceAvailable] || [_writeBuffer length] == 0) return;
-    NSInteger written = [_outputStream write:(const uint8_t *)[_writeBuffer bytes] maxLength:[_writeBuffer length]];
-    if (written > 0) {
-        [_writeBuffer replaceBytesInRange:NSMakeRange(0, (NSUInteger)written) withBytes:NULL length:0];
+    while (_outputStream && [_outputStream hasSpaceAvailable] && [_writeBuffer length] > 0) {
+        NSInteger written = [_outputStream write:(const uint8_t *)[_writeBuffer bytes] maxLength:[_writeBuffer length]];
+        if (written > 0) {
+            [_writeBuffer replaceBytesInRange:NSMakeRange(0, (NSUInteger)written) withBytes:NULL length:0];
+        } else {
+            break;
+        }
     }
 }
 
 - (BOOL)sendJSON:(NSDictionary *)jsonObject {
-    if (!jsonObject || !_isConnected) return NO;
+    if (!jsonObject) return NO;
+
+    NSUInteger targetGen = 0;
+    NSThread *netThread = nil;
+    @synchronized(self) {
+        if (!_isConnected || !_networkThread || ![_networkThread isExecuting]) return NO;
+        if ([_writeBuffer length] >= kPAMaxWriteBufferBytes) return NO;
+        targetGen = _connectionGen;
+        netThread = [[_networkThread retain] autorelease];
+    }
+
     NSError *err = nil;
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:0 error:&err];
     if (!jsonData || err) return NO;
@@ -285,14 +395,24 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     NSData *frame = [self buildFrameWithOpcode:0x1 payload:jsonData];
     if (!frame) return NO;
 
-    if (_networkThread && [_networkThread isExecuting]) {
-        [self performSelector:@selector(enqueueFrameOnNetworkThread:) onThread:_networkThread withObject:frame waitUntilDone:NO];
-        return YES;
-    }
-    return NO;
+    NSDictionary *item = [NSDictionary dictionaryWithObjectsAndKeys:
+                          frame, @"frame",
+                          @(targetGen), @"gen",
+                          nil];
+    [self performSelector:@selector(enqueueFrameItemOnNetworkThread:) onThread:netThread withObject:item waitUntilDone:NO];
+    return YES;
 }
 
-- (void)enqueueFrameOnNetworkThread:(NSData *)frame {
+- (void)enqueueFrameItemOnNetworkThread:(NSDictionary *)item {
+    NSData *frame = [item objectForKey:@"frame"];
+    NSUInteger targetGen = [[item objectForKey:@"gen"] unsignedIntegerValue];
+    @synchronized(self) {
+        if (targetGen != _connectionGen || targetGen != _activeStreamGen || !_isConnected) return;
+        if ([_writeBuffer length] + [frame length] > kPAMaxWriteBufferBytes) {
+            [self handleDisconnectWithMessage:@"write_buffer_overflow" forGeneration:targetGen];
+            return;
+        }
+    }
     [_writeBuffer appendData:frame];
     [self flushWriteBuffer];
 }
@@ -343,6 +463,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 }
 
 - (void)stream:(NSStream *)aStream handleEvent:(NSStreamEvent)eventCode {
+    NSUInteger streamGen = _activeStreamGen;
     switch (eventCode) {
         case NSStreamEventHasSpaceAvailable:
             if (aStream == _outputStream) {
@@ -355,22 +476,27 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
                 uint8_t buf[4096];
                 NSInteger bytesRead = [_inputStream read:buf maxLength:sizeof(buf)];
                 if (bytesRead > 0) {
+                    NSUInteger maxAllowed = _handshakeComplete ? (kPAMaxFramePayloadBytes + 64) : kPAMaxHandshakeHeaderBytes;
+                    if ([_readBuffer length] + (NSUInteger)bytesRead > maxAllowed) {
+                        [self handleDisconnectWithMessage:@"read_buffer_limit_exceeded" forGeneration:streamGen];
+                        return;
+                    }
                     [_readBuffer appendBytes:buf length:(NSUInteger)bytesRead];
-                    [self processReadBuffer];
+                    [self processReadBufferForGeneration:streamGen];
                 } else if (bytesRead == 0) {
-                    [self handleDisconnectWithMessage:@"eof"];
+                    [self handleDisconnectWithMessage:@"eof" forGeneration:streamGen];
                 }
             }
             break;
 
         case NSStreamEventErrorOccurred: {
             NSError *err = [aStream streamError];
-            [self handleDisconnectWithMessage:(err ? [err localizedDescription] : @"stream_error")];
+            [self handleDisconnectWithMessage:(err ? [err localizedDescription] : @"stream_error") forGeneration:streamGen];
             break;
         }
 
         case NSStreamEventEndEncountered:
-            [self handleDisconnectWithMessage:@"stream_ended"];
+            [self handleDisconnectWithMessage:@"stream_ended" forGeneration:streamGen];
             break;
 
         default:
@@ -378,7 +504,33 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     }
 }
 
-- (void)processReadBuffer {
+- (BOOL)validateHandshakeResponse:(NSString *)headerStr {
+    if (!headerStr) return NO;
+    NSArray *lines = [headerStr componentsSeparatedByString:@"\r\n"];
+    if ([lines count] == 0) return NO;
+
+    NSString *statusLine = [lines objectAtIndex:0];
+    if (![statusLine hasPrefix:@"HTTP/1.1 101"]) return NO;
+
+    NSString *acceptValue = nil;
+    for (NSUInteger i = 1; i < [lines count]; i++) {
+        NSString *line = [lines objectAtIndex:i];
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        NSString *name = [[[line substringToIndex:colon.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] lowercaseString];
+        if ([name isEqualToString:@"sec-websocket-accept"]) {
+            acceptValue = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            break;
+        }
+    }
+
+    if (!acceptValue || !_expectedAcceptKey || ![acceptValue isEqualToString:_expectedAcceptKey]) {
+        return NO;
+    }
+    return YES;
+}
+
+- (void)processReadBufferForGeneration:(NSUInteger)streamGen {
     if (!_handshakeComplete) {
         NSData *marker = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
         NSRange range = [_readBuffer rangeOfData:marker options:0 range:NSMakeRange(0, [_readBuffer length])];
@@ -389,14 +541,19 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         NSString *headerStr = [[[NSString alloc] initWithData:headerData encoding:NSASCIIStringEncoding] autorelease];
         [_readBuffer replaceBytesInRange:NSMakeRange(0, headerEnd) withBytes:NULL length:0];
 
-        if (!headerStr || [headerStr rangeOfString:@" 101 "].location == NSNotFound) {
-            [self handleDisconnectWithMessage:@"handshake_rejected"];
+        if (![self validateHandshakeResponse:headerStr]) {
+            [self handleDisconnectWithMessage:@"handshake_rejected" forGeneration:streamGen];
             return;
         }
 
-        _handshakeComplete = YES;
-        _isConnected = YES;
-        _reconnectAttempt = 0;
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkHandshakeTimeoutForGenNumber:) object:@(streamGen)];
+
+        @synchronized(self) {
+            if (streamGen != _connectionGen) return;
+            _handshakeComplete = YES;
+            _isConnected = YES;
+            _reconnectAttempt = 0;
+        }
 
         NSDictionary *helloMsg = [NSDictionary dictionaryWithObject:@"hello" forKey:@"type"];
         NSData *helloData = [NSJSONSerialization dataWithJSONObject:helloMsg options:0 error:nil];
@@ -406,17 +563,23 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
             [self flushWriteBuffer];
         }
 
-        id<PAEdgeWebSocketClientDelegate> del = _delegate;
-        if (del && [del respondsToSelector:@selector(edgeWebSocketDidConnect:)]) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id<PAEdgeWebSocketClientDelegate> del = nil;
+            @synchronized(self) {
+                if (streamGen == _connectionGen && _isConnected) {
+                    del = _delegate;
+                }
+            }
+            if (del && [del respondsToSelector:@selector(edgeWebSocketDidConnect:)]) {
                 [del edgeWebSocketDidConnect:self];
-            });
-        }
+            }
+        });
     }
 
     while ([_readBuffer length] >= 2) {
         const uint8_t *bytes = (const uint8_t *)[_readBuffer bytes];
         NSUInteger totalLen = [_readBuffer length];
+        BOOL fin = (bytes[0] & 0x80) != 0;
         uint8_t opcode = bytes[0] & 0x0F;
         BOOL masked = (bytes[1] & 0x80) != 0;
         uint64_t payloadLen = bytes[1] & 0x7F;
@@ -442,8 +605,8 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
             offset += 4;
         }
 
-        if (payloadLen > 32 * 1024 * 1024) {
-            [self handleDisconnectWithMessage:@"frame_too_large"];
+        if (payloadLen > kPAMaxFramePayloadBytes) {
+            [self handleDisconnectWithMessage:@"frame_too_large" forGeneration:streamGen];
             return;
         }
         if (totalLen < offset + (NSUInteger)payloadLen) return;
@@ -459,7 +622,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         [_readBuffer replaceBytesInRange:NSMakeRange(0, offset + (NSUInteger)payloadLen) withBytes:NULL length:0];
 
         if (opcode == 0x8) {
-            [self handleDisconnectWithMessage:@"server_closed"];
+            [self handleDisconnectWithMessage:@"server_closed" forGeneration:streamGen];
             return;
         } else if (opcode == 0x9) {
             NSData *pong = [self buildFrameWithOpcode:0xA payload:payload];
@@ -467,15 +630,46 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
                 [_writeBuffer appendData:pong];
                 [self flushWriteBuffer];
             }
-        } else if (opcode == 0x1) {
-            NSError *jsonErr = nil;
-            id obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:&jsonErr];
-            if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {
-                id<PAEdgeWebSocketClientDelegate> del = _delegate;
-                if (del && [del respondsToSelector:@selector(edgeWebSocket:didReceiveJSON:)]) {
+        } else if (opcode == 0x1 || opcode == 0x0) {
+            NSData *completePayload = nil;
+            if (opcode == 0x1) {
+                if (fin) {
+                    [_fragmentBuffer setLength:0];
+                    _fragmentOpcode = 0;
+                    completePayload = payload;
+                } else {
+                    [_fragmentBuffer setLength:0];
+                    [_fragmentBuffer appendData:payload];
+                    _fragmentOpcode = 0x1;
+                }
+            } else if (_fragmentOpcode == 0x1) {
+                if ([_fragmentBuffer length] + [payload length] > kPAMaxFramePayloadBytes) {
+                    [self handleDisconnectWithMessage:@"fragmented_message_too_large" forGeneration:streamGen];
+                    return;
+                }
+                [_fragmentBuffer appendData:payload];
+                if (fin) {
+                    completePayload = [[_fragmentBuffer copy] autorelease];
+                    [_fragmentBuffer setLength:0];
+                    _fragmentOpcode = 0;
+                }
+            }
+
+            if (completePayload) {
+                NSError *jsonErr = nil;
+                id obj = [NSJSONSerialization JSONObjectWithData:completePayload options:0 error:&jsonErr];
+                if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {
                     NSDictionary *dictCopy = [[(NSDictionary *)obj retain] autorelease];
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        [del edgeWebSocket:self didReceiveJSON:dictCopy];
+                        id<PAEdgeWebSocketClientDelegate> del = nil;
+                        @synchronized(self) {
+                            if (streamGen == _connectionGen && _isConnected) {
+                                del = _delegate;
+                            }
+                        }
+                        if (del && [del respondsToSelector:@selector(edgeWebSocket:didReceiveJSON:)]) {
+                            [del edgeWebSocket:self didReceiveJSON:dictCopy];
+                        }
                     });
                 }
             }
@@ -483,25 +677,45 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     }
 }
 
-- (void)handleDisconnectWithMessage:(NSString *)message {
-    [_lastError release];
-    _lastError = [message copy];
+- (void)handleDisconnectWithMessage:(NSString *)message forGeneration:(NSUInteger)streamGen {
+    NSDictionary *retryParams = nil;
+    NSTimeInterval delay = 0.0;
+
+    @synchronized(self) {
+        if (streamGen != _connectionGen) {
+            return;
+        }
+        [_lastError release];
+        _lastError = [message copy];
+        if (_shouldReconnect && _activeConfig) {
+            delay = MIN(30.0, pow(2.0, (double)MIN(_reconnectAttempt, 4)));
+            _reconnectAttempt++;
+            retryParams = [NSDictionary dictionaryWithObjectsAndKeys:
+                           _activeConfig, @"config",
+                           @(streamGen), @"gen",
+                           nil];
+        }
+    }
+
     [self teardownStreamsOnCurrentThread];
 
     NSError *err = [NSError errorWithDomain:@"PAEdgeWebSocket"
                                        code:-1
                                    userInfo:[NSDictionary dictionaryWithObject:(message ? message : @"disconnected") forKey:NSLocalizedDescriptionKey]];
-    id<PAEdgeWebSocketClientDelegate> del = _delegate;
-    if (del && [del respondsToSelector:@selector(edgeWebSocket:didDisconnectWithError:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id<PAEdgeWebSocketClientDelegate> del = nil;
+        @synchronized(self) {
+            if (streamGen == _connectionGen) {
+                del = _delegate;
+            }
+        }
+        if (del && [del respondsToSelector:@selector(edgeWebSocket:didDisconnectWithError:)]) {
             [del edgeWebSocket:self didDisconnectWithError:err];
-        });
-    }
+        }
+    });
 
-    if (_shouldReconnect) {
-        NSTimeInterval delay = MIN(30.0, pow(2.0, (double)MIN(_reconnectAttempt, 4)));
-        _reconnectAttempt++;
-        [self performSelector:@selector(openStreamsOnCurrentThread) withObject:nil afterDelay:delay];
+    if (retryParams) {
+        [self performSelector:@selector(openStreamsWithParams:) withObject:retryParams afterDelay:delay];
     }
 }
 
