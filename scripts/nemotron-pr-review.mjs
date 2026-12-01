@@ -309,30 +309,34 @@ async function runReview() {
         let streamedContent = '';
         let finishReason = null;
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseBuffer += decoder.decode(value, { stream: true });
-          if (sseBuffer.length > 1024 * 1024) {
-            throw new Error('SSE pending line exceeded 1 MiB safety limit');
-          }
-          const lines = sseBuffer.split('\n');
-          sseBuffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data:')) continue;
-            const payload = trimmed.slice(5).trim();
-            if (payload === '[DONE]') continue;
-            const chunk = JSON.parse(payload);
-            const choice = chunk?.choices?.[0];
-            if (choice?.finish_reason) {
-              finishReason = choice.finish_reason;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            if (sseBuffer.length > 1024 * 1024) {
+              throw new Error('SSE pending line exceeded 1 MiB safety limit');
             }
-            const delta = choice?.delta?.content;
-            if (typeof delta === 'string') {
-              streamedContent += delta;
+            const lines = sseBuffer.split('\n');
+            sseBuffer = lines.pop() || '';
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith('data:')) continue;
+              const payload = trimmed.slice(5).trim();
+              if (payload === '[DONE]') continue;
+              const chunk = JSON.parse(payload);
+              const choice = chunk?.choices?.[0];
+              if (choice?.finish_reason) {
+                finishReason = choice.finish_reason;
+              }
+              const delta = choice?.delta?.content;
+              if (typeof delta === 'string') {
+                streamedContent += delta;
+              }
             }
           }
+        } finally {
+          await reader.cancel().catch(() => {});
         }
         const trimmedContent = streamedContent.trim();
         if (finishReason === 'length' && !extractVerdict(trimmedContent).verdict) {
