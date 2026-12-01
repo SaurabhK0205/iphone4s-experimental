@@ -164,7 +164,7 @@ Perform a deep reasoning audit on this pull request diff across CI/CD workflows,
 
 REPOSITORY ARCHITECTURE CONTEXT:
 - Fork PR Protection: Untrusted fork PRs use 'pull_request_target' strictly gated by maintainer authorization ('safe-to-test' label) and check out the repository's trusted 'base.ref', treating the fork diff purely as data. This is the required secure design.
-- Multi-Model Audit Sequencing: 'nemotron_review' declares 'needs: gemini_review' with 'if: always() && !cancelled() && (...)' to run sequentially after Gemini to eliminate concurrent API comment collisions, while ensuring Nemotron audits even if Gemini requests changes.
+- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel as independent mandatory gates so large PRs get faster feedback without sequential bottlenecks.
 - Comment Gating: 'issue_comment' triggers verify maintainer status ('OWNER', 'MEMBER', 'COLLABORATOR') before invoking actions.
 - Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
 
@@ -268,7 +268,7 @@ async function runReview() {
         if (attempt > 1) {
           console.log(`Retrying Nemotron review on ${modelName} (attempt ${attempt}/2)...`);
         }
-        const maxTokens = 4096;
+        const maxTokens = 16384;
         const response = await fetch(url, {
           method: 'POST',
           headers: {
