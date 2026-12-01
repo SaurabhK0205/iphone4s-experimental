@@ -3,6 +3,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMotion/CoreMotion.h>
+#import "PAEdgeWebSocketClient.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1081,7 +1082,7 @@ static void EnsurePassiveProximityMode(int mode, float brightness) {
 
 static volatile int32_t s_activeProximityGen = 0;
 
-@interface DeskCompanionViewController : UIViewController <UIGestureRecognizerDelegate, AVAudioRecorderDelegate, AVAudioPlayerDelegate> {
+@interface DeskCompanionViewController : UIViewController <UIGestureRecognizerDelegate, AVAudioRecorderDelegate, AVAudioPlayerDelegate, PAEdgeWebSocketClientDelegate> {
     // Canvas Background
     RadialGradientBackgroundView *_bgView;
 
@@ -1205,7 +1206,18 @@ static volatile int32_t s_activeProximityGen = 0;
     NSString *_lastRearSnapshotPath;
     NSTimer *_obstructionTimer;
     NSTimer *_rearFlipTimer;
+
+    // Phase 3.4: Untethered Cloudflare Edge WebSocket Client
+    PAEdgeWebSocketClient *_edgeClient;
+    NSString *_edgeLastSpeech;
+    NSString *_edgeLastProvider;
+    NSUInteger _edgeSessionGen;
 }
+
+- (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
+- (void)disconnectEdge;
+- (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera;
+- (NSDictionary *)getEdgeStatus;
 
 - (void)setupProceduralEngine;
 - (void)onProceduralDisplayLink:(CADisplayLink *)link;
@@ -1528,6 +1540,27 @@ static volatile int32_t s_activeProximityGen = 0;
     _currentOrientation = UIInterfaceOrientationPortrait;
     _isTransitioningOrientation = NO;
     _lastOrientationChangeTime = 0.0;
+
+    // Phase 3.4: Untethered Cloudflare Edge WebSocket Client
+    _edgeSessionGen = 0;
+    _edgeClient = [[PAEdgeWebSocketClient alloc] init];
+    _edgeClient.delegate = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+        NSString *edgeToken = [edgePrefs objectForKey:@"edge_token"];
+        if (![edgeToken isKindOfClass:[NSString class]]) edgeToken = nil;
+        NSString *edgeURL = [edgePrefs objectForKey:@"edge_url"];
+        if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
+            edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
+        }
+        NSString *urlCopy = [[edgeURL copy] autorelease];
+        NSString *tokCopy = [[edgeToken copy] autorelease];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_edgeSessionGen == 0) {
+                [self connectEdgeURL:urlCopy token:tokCopy];
+            }
+        });
+    });
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleAppDidEnterBackground:)
                                                  name:UIApplicationDidEnterBackgroundNotification
@@ -3549,6 +3582,198 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     });
 }
 
+#pragma mark - Untethered Cloudflare Edge WebSocket Integration
+
+- (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token {
+    _edgeSessionGen++;
+    if (!_edgeClient) {
+        _edgeClient = [[PAEdgeWebSocketClient alloc] init];
+        _edgeClient.delegate = self;
+    }
+    NSString *resolvedToken = ([token isKindOfClass:[NSString class]] && [token length] > 0) ? token : nil;
+    [_edgeClient connectToURL:urlString token:resolvedToken];
+}
+
+- (void)disconnectEdge {
+    _edgeSessionGen++;
+    if (_edgeClient) {
+        [_edgeClient disconnect];
+    }
+}
+
+- (NSDictionary *)getEdgeStatus {
+    NSDictionary *snap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
+    return @{
+        @"connected": (snap ? [snap objectForKey:@"connected"] : @(NO)),
+        @"endpoint": (snap ? [snap objectForKey:@"endpoint"] : @""),
+        @"last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
+        @"last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
+        @"last_error": (snap ? [snap objectForKey:@"last_error"] : @"")
+    };
+}
+
+- (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera {
+    if (!_edgeClient || !_edgeClient.isConnected) return NO;
+    [self setExpression:@"thinking"];
+
+    if (!withVision) {
+        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+        [payload setObject:@"turn" forKey:@"type"];
+        if (text) [payload setObject:text forKey:@"text"];
+        return [_edgeClient sendJSON:payload];
+    }
+
+    NSString *cam = ([camera isKindOfClass:[NSString class]] && [camera isEqualToString:@"back"]) ? @"back" : @"front";
+    NSUInteger targetGen = _edgeSessionGen;
+    PAEdgeWebSocketClient *targetClient = _edgeClient;
+    NSString *textCopy = [[text copy] autorelease];
+
+    [self takeSnapshot:cam completion:^(NSString *path, NSUInteger size, NSError *err) {
+        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+            NSLog(@"[EdgeWS] Dropping vision payload for stale session");
+            return;
+        }
+        if (!path || err) {
+            NSLog(@"[EdgeWS] Vision snapshot failed: %@", err ? [err localizedDescription] : @"missing_path");
+            if (self->_statusSubtitleLabel) {
+                self->_statusSubtitleLabel.text = @"Camera capture failed";
+            }
+            [self setExpression:@"neutral"];
+            return;
+        }
+
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSData *imgData = [NSData dataWithContentsOfFile:path];
+            if (!imgData || [imgData length] == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
+                    if (self->_statusSubtitleLabel) {
+                        self->_statusSubtitleLabel.text = @"Camera image read failed";
+                    }
+                    [self setExpression:@"neutral"];
+                });
+                return;
+            }
+            NSString *b64 = [targetClient base64EncodeData:imgData];
+            if (!b64 || [b64 length] == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
+                    [self setExpression:@"neutral"];
+                });
+                return;
+            }
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            [payload setObject:@"turn" forKey:@"type"];
+            if (textCopy) [payload setObject:textCopy forKey:@"text"];
+            NSString *key = [cam isEqualToString:@"back"] ? @"back_image_b64" : @"front_image_b64";
+            [payload setObject:b64 forKey:key];
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
+                    [targetClient sendJSON:payload];
+                }
+            });
+        });
+    }];
+    return YES;
+}
+
+- (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
+    if (client != _edgeClient) return;
+    NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
+    if (_statusTitleLabel) {
+        _statusTitleLabel.text = @"EDGE MONOLITH // ONLINE";
+    }
+}
+
+- (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
+    if (client != _edgeClient) return;
+    NSLog(@"[EdgeWS] Disconnected: %@", [error localizedDescription]);
+    if (_statusTitleLabel) {
+        _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
+    }
+}
+
+- (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didReceiveJSON:(NSDictionary *)json {
+    if (client != _edgeClient) return;
+    NSString *msgType = [json objectForKey:@"type"];
+    if (![msgType isKindOfClass:[NSString class]]) return;
+
+    if ([msgType isEqualToString:@"welcome"]) {
+        NSLog(@"[EdgeWS] Session ready: %@", json);
+        return;
+    }
+
+    if ([msgType isEqualToString:@"error"]) {
+        NSString *errCode = [json objectForKey:@"error"];
+        NSLog(@"[EdgeWS] Turn error: %@", json);
+        if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
+            _statusSubtitleLabel.text = [NSString stringWithFormat:@"Edge error: %@", errCode];
+        }
+        [self setExpression:@"neutral"];
+        return;
+    }
+
+    if ([msgType isEqualToString:@"action"]) {
+        NSDictionary *action = [json objectForKey:@"action"];
+        if (![action isKindOfClass:[NSDictionary class]]) return;
+
+        NSString *provider = [json objectForKey:@"provider"];
+        if ([provider isKindOfClass:[NSString class]]) {
+            [_edgeLastProvider release];
+            _edgeLastProvider = [provider copy];
+        }
+
+        NSString *speech = [action objectForKey:@"speech"];
+        if ([speech isKindOfClass:[NSString class]]) {
+            [_edgeLastSpeech release];
+            _edgeLastSpeech = [speech copy];
+            if (_statusSubtitleLabel) {
+                _statusSubtitleLabel.text = speech;
+            }
+        }
+
+        [self registerUserActivityWithReason:@"edge_action"];
+
+        NSString *expr = [action objectForKey:@"expression"];
+        if ([expr isKindOfClass:[NSString class]] && [expr length] > 0) {
+            [self setExpression:expr];
+        }
+
+        NSArray *lookAt = [action objectForKey:@"look_at"];
+        if ([lookAt isKindOfClass:[NSArray class]] && [lookAt count] >= 2) {
+            id xObj = [lookAt objectAtIndex:0];
+            id yObj = [lookAt objectAtIndex:1];
+            if ([xObj respondsToSelector:@selector(floatValue)] && [yObj respondsToSelector:@selector(floatValue)]) {
+                [self lookAtX:[xObj floatValue] y:[yObj floatValue] duration:0.35];
+            }
+        }
+
+        id torchVal = [action objectForKey:@"torch"];
+        if ([torchVal isKindOfClass:[NSNumber class]]) {
+            [self setTorch:[torchVal boolValue]];
+        }
+
+        NSString *haptic = [action objectForKey:@"haptic"];
+        if ([haptic isKindOfClass:[NSString class]]) {
+            if ([haptic isEqualToString:@"pulse"]) {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+            } else if ([haptic isEqualToString:@"double"]) {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                });
+            }
+        }
+
+        [self setSpeaking:YES];
+        [self playSoundNamed:@"chirp"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self setSpeaking:NO];
+        });
+    }
+}
+
 - (NSDictionary *)getTelemetry {
     if ([NSThread isMainThread]) {
         return [self _syncGetTelemetry];
@@ -3587,6 +3812,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     BKSProximityBridge bksBridge = GetBKSProximityBridge();
 
     CGAffineTransform vt = self.view.transform;
+    NSDictionary *edgeSnap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
     return @{
         @"device": @"iPhone 4S (N94AP)",
         @"os": @"iOS 6.1.3 (10B329)",
@@ -3641,7 +3867,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"speaker_available": @(YES),
         @"microphone_available": @(YES),
         @"left_eye_params": ProceduralEyeConfigToArray(_leftCurrentConfig),
-        @"right_eye_params": ProceduralEyeConfigToArray(_rightCurrentConfig)
+        @"right_eye_params": ProceduralEyeConfigToArray(_rightCurrentConfig),
+        @"edge_connected": (edgeSnap ? [edgeSnap objectForKey:@"connected"] : @(NO)),
+        @"edge_endpoint": (edgeSnap ? [edgeSnap objectForKey:@"endpoint"] : @""),
+        @"edge_last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
+        @"edge_last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
+        @"edge_last_error": (edgeSnap ? [edgeSnap objectForKey:@"last_error"] : @"")
     };
 }
 
@@ -3718,6 +3949,16 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [_statusDot release];
     [_statusTitleLabel release];
     [_statusSubtitleLabel release];
+    if (_edgeClient) {
+        _edgeClient.delegate = nil;
+        [_edgeClient disconnect];
+        [_edgeClient release];
+        _edgeClient = nil;
+    }
+    [_edgeLastSpeech release];
+    _edgeLastSpeech = nil;
+    [_edgeLastProvider release];
+    _edgeLastProvider = nil;
     [_clockTimer invalidate];
     [_blinkTimer invalidate];
     [_saccadeTimer invalidate];
@@ -4356,6 +4597,67 @@ static void *SocketServerThread(void *arg) {
                                 });
                             }
                         });
+                    } else if ([command isEqualToString:@"edge_connect"]) {
+                        NSString *urlStr = [cmdDict objectForKey:@"url"];
+                        NSString *token = [cmdDict objectForKey:@"token"];
+                        if (!urlStr || ![urlStr isKindOfClass:[NSString class]] || [urlStr length] == 0) {
+                            urlStr = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
+                        }
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (g_viewController) {
+                                [g_viewController connectEdgeURL:urlStr token:([token isKindOfClass:[NSString class]] ? token : nil)];
+                            }
+                        });
+                        [response setObject:@"ok" forKey:@"status"];
+                        [response setObject:urlStr forKey:@"url"];
+                    } else if ([command isEqualToString:@"edge_disconnect"]) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (g_viewController) [g_viewController disconnectEdge];
+                        });
+                        [response setObject:@"ok" forKey:@"status"];
+                    } else if ([command isEqualToString:@"edge_status"]) {
+                        handledAsynchronously = YES;
+                        [ctx retain];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithObject:@"ok" forKey:@"status"];
+                            if (g_viewController) {
+                                NSDictionary *edgeInfo = [g_viewController getEdgeStatus];
+                                if (edgeInfo) [resp addEntriesFromDictionary:edgeInfo];
+                            }
+                            NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                SafeSendAndClose(ctx, data);
+                                [ctx release];
+                            });
+                        });
+                    } else if ([command isEqualToString:@"edge_turn"]) {
+                        NSString *text = [cmdDict objectForKey:@"text"];
+                        id withVisionObj = [cmdDict objectForKey:@"with_vision"];
+                        BOOL withVision = (withVisionObj && [withVisionObj respondsToSelector:@selector(boolValue)]) ? [withVisionObj boolValue] : NO;
+                        id camObj = [cmdDict objectForKey:@"camera"];
+                        NSString *cam = [camObj isKindOfClass:[NSString class]] ? camObj : nil;
+                        if (!text || ![text isKindOfClass:[NSString class]] || [text length] == 0) {
+                            [response setObject:@"invalid_parameter" forKey:@"error"];
+                        } else {
+                            handledAsynchronously = YES;
+                            NSString *textCopy = [[text copy] autorelease];
+                            NSString *camCopy = [[cam copy] autorelease];
+                            [ctx retain];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NSMutableDictionary *resp = [NSMutableDictionary dictionary];
+                                if (g_viewController && [g_viewController sendEdgeTurnText:textCopy withVision:withVision camera:camCopy]) {
+                                    [resp setObject:@"ok" forKey:@"status"];
+                                } else {
+                                    [resp setObject:@"failed" forKey:@"status"];
+                                    [resp setObject:@"edge_not_connected" forKey:@"error"];
+                                }
+                                NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                    SafeSendAndClose(ctx, data);
+                                    [ctx release];
+                                });
+                            });
+                        }
                     } else if ([command isEqualToString:@"telemetry"]) {
                         [response setObject:@"ok" forKey:@"status"];
                         if (g_viewController) [response addEntriesFromDictionary:[g_viewController getTelemetry]];

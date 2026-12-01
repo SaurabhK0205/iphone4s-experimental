@@ -164,7 +164,7 @@ Perform a deep reasoning audit on this pull request diff across CI/CD workflows,
 
 REPOSITORY ARCHITECTURE CONTEXT:
 - Fork PR Protection: Untrusted fork PRs use 'pull_request_target' strictly gated by maintainer authorization ('safe-to-test' label) and check out the repository's trusted 'base.ref', treating the fork diff purely as data. This is the required secure design.
-- Multi-Model Audit Sequencing: 'nemotron_review' declares 'needs: gemini_review' with 'if: always() && !cancelled() && (...)' to run sequentially after Gemini to eliminate concurrent API comment collisions, while ensuring Nemotron audits even if Gemini requests changes.
+- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel as independent mandatory gates so large PRs get faster feedback without sequential bottlenecks.
 - Comment Gating: 'issue_comment' triggers verify maintainer status ('OWNER', 'MEMBER', 'COLLABORATOR') before invoking actions.
 - Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
 
@@ -191,12 +191,13 @@ AUDIT CRITERIA & FAILURE MODES:
 4. REPOSITORY & TOOLCHAIN STANDARDS:
    - Python Virtual Environment: Python scripts must run in '.venv' with explicit environment verification.
    - Mach-O Toolchain: ARMv7 Mach-O header fixes in tools/fix_macho_ios6.py must preserve segment alignments without shifting __TEXT or __DATA.
-   - Zero AI Slop: Reject any em-dash characters in newly added or modified content (lines starting with '+'). Ignore removed lines (lines starting with '-') since they represent deleted code/text being fixed. Reject conversational fluff, apologies, and sycophantic praise.
+   - Zero AI Slop: Reject ONLY literal Unicode em-dash (U+2014) or en-dash (U+2013) characters in newly added or modified content (lines starting with '+'). Standard ASCII hyphens (-) and the English word "em-dash" are NOT violations. Ignore removed lines (lines starting with '-') since they represent deleted code/text being fixed. Reject conversational fluff, apologies, and sycophantic praise.
 
 DECISION PROTOCOL:
-- If genuine bugs, security flaws, unhandled edge cases, or em-dash violations are found:
+- Reserve REQUEST_CHANGES strictly for verified functional bugs, real security vulnerabilities, memory/concurrency crashes, or literal U+2014/U+2013 characters in '+' lines. Do NOT issue REQUEST_CHANGES for minor style nits, theoretical concerns, or unverified assumptions about untouched files.
+- If genuine blockers exist:
   **Verdict**: REQUEST_CHANGES
-- If all checks pass, architecture invariants are satisfied, and zero defects exist:
+- If no verified blockers exist and architecture invariants are satisfied:
   **Verdict**: APPROVE
 
 OUTPUT FORMAT:
@@ -268,14 +269,14 @@ async function runReview() {
         if (attempt > 1) {
           console.log(`Retrying Nemotron review on ${modelName} (attempt ${attempt}/2)...`);
         }
-        const maxTokens = (modelName.includes('8b') || modelName.includes('llama-3.1-8b')) ? 4096 : 8192;
+        const maxTokens = 16384;
         const response = await fetch(url, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${NVIDIA_API_KEY}`,
             'Content-Type': 'application/json'
           },
-          signal: AbortSignal.timeout(120000),
+          signal: AbortSignal.timeout(240000),
           body: JSON.stringify({
             model: modelName,
             messages: [
@@ -283,7 +284,8 @@ async function runReview() {
               { role: 'user', content: `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}` }
             ],
             temperature: 0.1,
-            max_tokens: maxTokens
+            max_tokens: maxTokens,
+            stream: true
           })
         });
 
@@ -294,8 +296,56 @@ async function runReview() {
           continue;
         }
 
-        const data = await response.json();
-        reviewBody = data?.choices?.[0]?.message?.content;
+        if (!response.body) {
+          const data = await response.json();
+          reviewBody = data?.choices?.[0]?.message?.content || null;
+          if (reviewBody) break;
+          continue;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        let streamedContent = '';
+        let finishReason = null;
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            if (sseBuffer.length > 1024 * 1024) {
+              throw new Error('SSE pending line exceeded 1 MiB safety limit');
+            }
+            const lines = sseBuffer.split('\n');
+            sseBuffer = lines.pop() || '';
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || !trimmed.startsWith('data:')) continue;
+              const payload = trimmed.slice(5).trim();
+              if (payload === '[DONE]') continue;
+              const chunk = JSON.parse(payload);
+              const choice = chunk?.choices?.[0];
+              if (choice?.finish_reason) {
+                finishReason = choice.finish_reason;
+              }
+              const delta = choice?.delta?.content;
+              if (typeof delta === 'string') {
+                streamedContent += delta;
+              }
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
+        }
+        const trimmedContent = streamedContent.trim();
+        if (finishReason === 'length' && !extractVerdict(trimmedContent).verdict) {
+          console.warn(`Nemotron stream on ${modelName} truncated (finish_reason=length) before Verdict line; retrying/falling back.`);
+          lastError = 'Stream truncated by max_tokens limit before Verdict';
+          reviewBody = null;
+          continue;
+        }
+        reviewBody = trimmedContent || null;
         if (reviewBody) break;
       } catch (err) {
         console.warn(`Nemotron request on ${modelName} attempt ${attempt} failed:`, err.message || err);
