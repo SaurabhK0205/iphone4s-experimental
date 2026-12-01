@@ -268,7 +268,7 @@ async function runReview() {
         if (attempt > 1) {
           console.log(`Retrying Nemotron review on ${modelName} (attempt ${attempt}/2)...`);
         }
-        const maxTokens = (modelName.includes('8b') || modelName.includes('llama-3.1-8b')) ? 4096 : 8192;
+        const maxTokens = 4096;
         const response = await fetch(url, {
           method: 'POST',
           headers: {
@@ -283,7 +283,8 @@ async function runReview() {
               { role: 'user', content: `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}` }
             ],
             temperature: 0.1,
-            max_tokens: maxTokens
+            max_tokens: maxTokens,
+            stream: true
           })
         });
 
@@ -294,8 +295,41 @@ async function runReview() {
           continue;
         }
 
-        const data = await response.json();
-        reviewBody = data?.choices?.[0]?.message?.content;
+        if (!response.body) {
+          const data = await response.json();
+          reviewBody = data?.choices?.[0]?.message?.content || null;
+          if (reviewBody) break;
+          continue;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        let streamedContent = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split('\n');
+          sseBuffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            try {
+              const chunk = JSON.parse(payload);
+              const delta = chunk?.choices?.[0]?.delta?.content;
+              if (typeof delta === 'string') {
+                streamedContent += delta;
+              }
+            } catch {
+              // Ignore malformed SSE keepalive/partial chunk
+            }
+          }
+        }
+        reviewBody = streamedContent.trim() || null;
         if (reviewBody) break;
       } catch (err) {
         console.warn(`Nemotron request on ${modelName} attempt ${attempt} failed:`, err.message || err);
