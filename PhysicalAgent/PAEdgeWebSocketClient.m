@@ -82,12 +82,18 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 }
 
 - (void)dealloc {
+    NSThread *netThread = nil;
     @synchronized(self) {
         _shouldReconnect = NO;
         _delegate = nil;
         _connectionGen++;
+        netThread = _networkThread;
     }
-    [self teardownStreamsOnCurrentThread];
+    if (netThread && [netThread isExecuting] && [NSThread currentThread] != netThread) {
+        [self performSelector:@selector(cancelAndTeardownOnNetworkThread) onThread:netThread withObject:nil waitUntilDone:YES];
+    } else {
+        [self teardownStreamsOnCurrentThread];
+    }
     [_readBuffer release];
     [_writeBuffer release];
     [_fragmentBuffer release];
