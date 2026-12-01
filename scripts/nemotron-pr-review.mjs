@@ -313,6 +313,9 @@ async function runReview() {
           const { done, value } = await reader.read();
           if (done) break;
           sseBuffer += decoder.decode(value, { stream: true });
+          if (sseBuffer.length > 1024 * 1024) {
+            throw new Error('SSE pending line exceeded 1 MiB safety limit');
+          }
           const lines = sseBuffer.split('\n');
           sseBuffer = lines.pop() || '';
           for (const line of lines) {
@@ -320,18 +323,14 @@ async function runReview() {
             if (!trimmed || !trimmed.startsWith('data:')) continue;
             const payload = trimmed.slice(5).trim();
             if (payload === '[DONE]') continue;
-            try {
-              const chunk = JSON.parse(payload);
-              const choice = chunk?.choices?.[0];
-              if (choice?.finish_reason) {
-                finishReason = choice.finish_reason;
-              }
-              const delta = choice?.delta?.content;
-              if (typeof delta === 'string') {
-                streamedContent += delta;
-              }
-            } catch {
-              // Ignore malformed SSE keepalive/partial chunk
+            const chunk = JSON.parse(payload);
+            const choice = chunk?.choices?.[0];
+            if (choice?.finish_reason) {
+              finishReason = choice.finish_reason;
+            }
+            const delta = choice?.delta?.content;
+            if (typeof delta === 'string') {
+              streamedContent += delta;
             }
           }
         }

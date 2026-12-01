@@ -1545,14 +1545,22 @@ static volatile int32_t s_activeProximityGen = 0;
     _edgeSessionGen = 0;
     _edgeClient = [[PAEdgeWebSocketClient alloc] init];
     _edgeClient.delegate = self;
-    NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
-    NSString *edgeToken = [edgePrefs objectForKey:@"edge_token"];
-    if (![edgeToken isKindOfClass:[NSString class]]) edgeToken = nil;
-    NSString *edgeURL = [edgePrefs objectForKey:@"edge_url"];
-    if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
-        edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
-    }
-    [self connectEdgeURL:edgeURL token:edgeToken];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+        NSString *edgeToken = [edgePrefs objectForKey:@"edge_token"];
+        if (![edgeToken isKindOfClass:[NSString class]]) edgeToken = nil;
+        NSString *edgeURL = [edgePrefs objectForKey:@"edge_url"];
+        if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
+            edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
+        }
+        NSString *urlCopy = [[edgeURL copy] autorelease];
+        NSString *tokCopy = [[edgeToken copy] autorelease];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_edgeSessionGen == 0) {
+                [self connectEdgeURL:urlCopy token:tokCopy];
+            }
+        });
+    });
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleAppDidEnterBackground:)
                                                  name:UIApplicationDidEnterBackgroundNotification
@@ -3582,14 +3590,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _edgeClient = [[PAEdgeWebSocketClient alloc] init];
         _edgeClient.delegate = self;
     }
-    NSString *resolvedToken = token;
-    if (!resolvedToken || [resolvedToken length] == 0) {
-        NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
-        id stored = [edgePrefs objectForKey:@"edge_token"];
-        if ([stored isKindOfClass:[NSString class]] && [stored length] > 0) {
-            resolvedToken = stored;
-        }
-    }
+    NSString *resolvedToken = ([token isKindOfClass:[NSString class]] && [token length] > 0) ? token : nil;
     [_edgeClient connectToURL:urlString token:resolvedToken];
 }
 
@@ -3628,6 +3629,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSString *textCopy = [[text copy] autorelease];
 
     [self takeSnapshot:cam completion:^(NSString *path, NSUInteger size, NSError *err) {
+        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+            NSLog(@"[EdgeWS] Dropping vision payload for stale session");
+            return;
+        }
         if (!path || err) {
             NSLog(@"[EdgeWS] Vision snapshot failed: %@", err ? [err localizedDescription] : @"missing_path");
             if (self->_statusSubtitleLabel) {
@@ -3636,15 +3641,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [self setExpression:@"neutral"];
             return;
         }
-        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
-            NSLog(@"[EdgeWS] Dropping vision payload for stale session");
-            return;
-        }
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             NSData *imgData = [NSData dataWithContentsOfFile:path];
             if (!imgData || [imgData length] == 0) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     if (self->_statusSubtitleLabel) {
                         self->_statusSubtitleLabel.text = @"Camera image read failed";
                     }
@@ -3655,6 +3657,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             NSString *b64 = [targetClient base64EncodeData:imgData];
             if (!b64 || [b64 length] == 0) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     [self setExpression:@"neutral"];
                 });
                 return;

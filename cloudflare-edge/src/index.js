@@ -130,18 +130,27 @@ function base64ToUint8Array(b64) {
 
 async function fetchWithBackoff(url, options, maxAttempts = 2) {
   let lastResp = null;
+  let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const resp = await fetch(url, options);
-    if (resp.ok || (resp.status !== 429 && resp.status < 500)) {
-      return resp;
+    try {
+      const resp = await fetch(url, {
+        ...options,
+        signal: options?.signal || AbortSignal.timeout(12000),
+      });
+      if (resp.ok || (resp.status !== 429 && resp.status < 500)) {
+        return resp;
+      }
+      lastResp = resp;
+    } catch (err) {
+      lastErr = err;
     }
-    lastResp = resp;
     if (attempt + 1 < maxAttempts) {
       const delayMs = 250 * (attempt + 1);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
-  return lastResp;
+  if (lastResp) return lastResp;
+  throw lastErr || new Error("Upstream fetch failed");
 }
 
 async function transcribeWithGroq(audioBytes, apiKey) {
@@ -392,7 +401,9 @@ export class TarsSession extends DurableObject {
   }
 
   async webSocketMessage(ws, message) {
-    const rawSize = typeof message === "string" ? message.length : (message?.byteLength || 0);
+    const rawSize = typeof message === "string"
+      ? new TextEncoder().encode(message).byteLength
+      : (message?.byteLength || 0);
     if (rawSize > MAX_AUDIO_B64_CHARS + 2 * 1024 * 1024) {
       ws.send(JSON.stringify({ type: "error", error: "payload_too_large" }));
       return;

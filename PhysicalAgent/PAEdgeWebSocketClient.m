@@ -56,6 +56,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     NSInteger _reconnectAttempt;
     NSUInteger _connectionGen;
     NSUInteger _activeStreamGen;
+    NSUInteger _pendingWriteBytes;
     NSDictionary *_activeConfig;
     NSString *_endpointURL;
     NSString *_expectedAcceptKey;
@@ -179,6 +180,9 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
             _isConnected = NO;
             [_lastError release];
             _lastError = [@"invalid_or_insecure_websocket_url" copy];
+            if (_networkThread && [_networkThread isExecuting]) {
+                [self performSelector:@selector(cancelAndTeardownOnNetworkThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
+            }
             return;
         }
 
@@ -269,6 +273,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     @synchronized(self) {
         _handshakeComplete = NO;
         _isConnected = NO;
+        _pendingWriteBytes = 0;
     }
     [_readBuffer setLength:0];
     [_writeBuffer setLength:0];
@@ -386,6 +391,9 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
             break;
         }
     }
+    @synchronized(self) {
+        _pendingWriteBytes = [_writeBuffer length];
+    }
 }
 
 - (BOOL)sendJSON:(NSDictionary *)jsonObject {
@@ -395,7 +403,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     NSThread *netThread = nil;
     @synchronized(self) {
         if (!_isConnected || !_networkThread || ![_networkThread isExecuting]) return NO;
-        if ([_writeBuffer length] >= kPAMaxWriteBufferBytes) return NO;
+        if (_pendingWriteBytes >= kPAMaxWriteBufferBytes) return NO;
         targetGen = _connectionGen;
         netThread = [[_networkThread retain] autorelease];
     }
@@ -428,6 +436,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
             return;
         }
         [_writeBuffer appendData:frame];
+        _pendingWriteBytes = [_writeBuffer length];
     }
     [self flushWriteBuffer];
 }
@@ -495,7 +504,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
                     uint8_t buf[4096];
                     NSInteger bytesRead = [_inputStream read:buf maxLength:sizeof(buf)];
                     if (bytesRead > 0) {
-                        NSUInteger maxAllowed = _handshakeComplete ? (kPAMaxFramePayloadBytes + 64) : kPAMaxHandshakeHeaderBytes;
+                        NSUInteger maxAllowed = _handshakeComplete ? (kPAMaxFramePayloadBytes * 2) : kPAMaxHandshakeHeaderBytes;
                         if ([_readBuffer length] + (NSUInteger)bytesRead > maxAllowed) {
                             [self handleDisconnectWithMessage:@"read_buffer_limit_exceeded" forGeneration:streamGen];
                             return;
