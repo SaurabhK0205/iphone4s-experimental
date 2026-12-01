@@ -128,6 +128,22 @@ function base64ToUint8Array(b64) {
   return bytes;
 }
 
+async function fetchWithBackoff(url, options, maxAttempts = 2) {
+  let lastResp = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const resp = await fetch(url, options);
+    if (resp.ok || (resp.status !== 429 && resp.status < 500)) {
+      return resp;
+    }
+    lastResp = resp;
+    if (attempt + 1 < maxAttempts) {
+      const delayMs = 250 * (attempt + 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return lastResp;
+}
+
 async function transcribeWithGroq(audioBytes, apiKey) {
   const form = new FormData();
   const blob = new Blob([audioBytes], { type: "audio/wav" });
@@ -135,7 +151,7 @@ async function transcribeWithGroq(audioBytes, apiKey) {
   form.append("model", "whisper-large-v3-turbo");
   form.append("response_format", "json");
 
-  const resp = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+  const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/audio/transcriptions", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -202,7 +218,7 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
   if (!hasVision) {
     body.response_format = { type: "json_object" };
   }
-  const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+  const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.GROQ_API_KEY}`,
@@ -253,7 +269,7 @@ async function thinkOpenRouter(env, systemPrompt, history, transcript, frontImag
     temperature: 0.6,
     max_tokens: 320,
   };
-  const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const resp = await fetchWithBackoff("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
@@ -293,7 +309,7 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
   }
   contents.push({ role: "user", parts: userParts });
 
-  const resp = await fetch(url, {
+  const resp = await fetchWithBackoff(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

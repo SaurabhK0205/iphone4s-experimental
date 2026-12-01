@@ -4609,17 +4609,20 @@ static void *SocketServerThread(void *arg) {
                         });
                         [response setObject:@"ok" forKey:@"status"];
                     } else if ([command isEqualToString:@"edge_status"]) {
-                        [response setObject:@"ok" forKey:@"status"];
-                        if (g_viewController) {
-                            __block NSDictionary *edgeInfo = nil;
-                            dispatch_sync(dispatch_get_main_queue(), ^{
-                                edgeInfo = [[g_viewController getEdgeStatus] retain];
-                            });
-                            if (edgeInfo) {
-                                [response addEntriesFromDictionary:edgeInfo];
-                                [edgeInfo release];
+                        handledAsynchronously = YES;
+                        [ctx retain];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithObject:@"ok" forKey:@"status"];
+                            if (g_viewController) {
+                                NSDictionary *edgeInfo = [g_viewController getEdgeStatus];
+                                if (edgeInfo) [resp addEntriesFromDictionary:edgeInfo];
                             }
-                        }
+                            NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                SafeSendAndClose(ctx, data);
+                                [ctx release];
+                            });
+                        });
                     } else if ([command isEqualToString:@"edge_turn"]) {
                         NSString *text = [cmdDict objectForKey:@"text"];
                         id withVisionObj = [cmdDict objectForKey:@"with_vision"];
