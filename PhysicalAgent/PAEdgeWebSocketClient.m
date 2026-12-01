@@ -266,7 +266,7 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     }
     [_readBuffer setLength:0];
     [_writeBuffer setLength:0];
-    [_fragmentBuffer setLength:0];
+    [_fragmentBuffer setData:[NSData data]];
     _fragmentOpcode = 0;
 }
 
@@ -281,6 +281,11 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
         }
         _activeStreamGen = targetGen;
     }
+
+    [_readBuffer setLength:0];
+    [_writeBuffer setLength:0];
+    [_fragmentBuffer setData:[NSData data]];
+    _fragmentOpcode = 0;
 
     NSString *host = [config objectForKey:@"host"];
     NSInteger port = [[config objectForKey:@"port"] integerValue];
@@ -408,13 +413,16 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     NSData *frame = [item objectForKey:@"frame"];
     NSUInteger targetGen = [[item objectForKey:@"gen"] unsignedIntegerValue];
     @synchronized(self) {
-        if (targetGen != _connectionGen || targetGen != _activeStreamGen || !_isConnected) return;
+        // Silently drop stale frames from a superseded or closed connection generation
+        if (targetGen != _connectionGen || targetGen != _activeStreamGen || !_isConnected) {
+            return;
+        }
         if ([_writeBuffer length] + [frame length] > kPAMaxWriteBufferBytes) {
             [self handleDisconnectWithMessage:@"write_buffer_overflow" forGeneration:targetGen];
             return;
         }
+        [_writeBuffer appendData:frame];
     }
-    [_writeBuffer appendData:frame];
     [self flushWriteBuffer];
 }
 

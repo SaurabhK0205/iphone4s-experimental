@@ -355,6 +355,9 @@ function isAuthorized(request, env) {
 
 export class TarsSession extends DurableObject {
   async fetch(request) {
+    if (!isAuthorized(request, this.env)) {
+      return jsonResponse({ error: "unauthorized" }, 401);
+    }
     const upgradeHeader = request.headers.get("Upgrade") || "";
     if (upgradeHeader.toLowerCase() !== "websocket") {
       return jsonResponse({ error: "Expected Upgrade: websocket" }, 426);
