@@ -13,8 +13,19 @@ const VALID_EXPRESSIONS = new Set([
 const DEFAULT_PERSONALITY = {
   humor_percent: 75,
   honesty_percent: 90,
+  sarcasm_percent: 70,
+  curiosity_percent: 65,
+  mischief_percent: 55,
+  sociability_percent: 55,
+  patience_percent: 60,
+  irritability_percent: 45,
+  familiarity_percent: 20,
 };
 
+const PERSONALITY_KEYS = Object.keys(DEFAULT_PERSONALITY);
+const MAX_TRAIT_DELTA = 3;
+const MAX_MEMORIES = 20;
+const MAX_PREFERENCES = 15;
 const MAX_HISTORY_TURNS = 10;
 const MAX_AUDIO_B64_CHARS = 20 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = 14 * 1024 * 1024;
@@ -33,6 +44,97 @@ function rejectEmDashes(text) {
   return text;
 }
 
+function defaultMoodForPersonality(personality, nowMs = Date.now()) {
+  const curiosityBase = clampPercent((personality?.curiosity_percent ?? 65) * 0.5, 32);
+  const warmthBase = clampPercent((personality?.familiarity_percent ?? 20) * 0.6, 12);
+  return {
+    annoyance: 0,
+    curiosity: curiosityBase,
+    boredom: 10,
+    warmth: warmthBase,
+    updated_at: nowMs,
+  };
+}
+
+function defaultInteractionStats(nowMs = Date.now()) {
+  return {
+    total_turns: 0,
+    last_interaction_at: nowMs,
+    ignore_streak: 0,
+    shake_count_total: 0,
+    obstruction_count_total: 0,
+    tease_count_total: 0,
+  };
+}
+
+function clampTraitFloat(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
+}
+
+function decayMood(mood, personality, nowMs = Date.now()) {
+  const base = defaultMoodForPersonality(personality, nowMs);
+  if (!mood || typeof mood !== "object") return base;
+  const prevMs = Number.isFinite(Number(mood.updated_at)) ? Number(mood.updated_at) : nowMs;
+  const elapsedMin = Math.max(0, (nowMs - prevMs) / 60000);
+  const moveToward = (val, target, ratePerMin) => {
+    const num = clampTraitFloat(val, target);
+    const step = elapsedMin * ratePerMin;
+    if (num > target) return Math.max(target, Math.round((num - step) * 100) / 100);
+    if (num < target) return Math.min(target, Math.round((num + step) * 100) / 100);
+    return num;
+  };
+  return {
+    annoyance: moveToward(mood.annoyance, 0, 2.5),
+    curiosity: moveToward(mood.curiosity, base.curiosity, 1.0),
+    boredom: Math.min(70, Math.round((clampTraitFloat(mood.boredom, base.boredom) + elapsedMin * 0.5) * 100) / 100),
+    warmth: moveToward(mood.warmth, base.warmth, 0.8),
+    updated_at: nowMs,
+  };
+}
+
+function clampPersonalityObject(raw, fallback = DEFAULT_PERSONALITY) {
+  const result = {};
+  for (const key of PERSONALITY_KEYS) {
+    result[key] = clampPercent(raw?.[key], fallback[key] ?? DEFAULT_PERSONALITY[key]);
+  }
+  return result;
+}
+
+function applyPersonalityDeltas(current, deltas) {
+  const next = { ...current };
+  if (!deltas || typeof deltas !== "object") return next;
+  for (const key of PERSONALITY_KEYS) {
+    const rawDelta = Number(deltas[key]);
+    if (!Number.isFinite(rawDelta) || rawDelta === 0) continue;
+    const bounded = Math.max(-MAX_TRAIT_DELTA, Math.min(MAX_TRAIT_DELTA, Math.round(rawDelta)));
+    next[key] = clampPercent(next[key] + bounded, current[key]);
+  }
+  return next;
+}
+
+function selectRelevantMemories(memories, queryText, limit = 4) {
+  if (!Array.isArray(memories) || memories.length === 0) return [];
+  const tokens = String(queryText || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+  if (tokens.length === 0) {
+    return memories.slice(-limit);
+  }
+  const scored = memories.map((m, idx) => {
+    const text = String(m?.summary || "").toLowerCase();
+    let score = idx * 0.05; // slight recency bias
+    for (const tok of tokens) {
+      if (text.includes(tok)) score += 1;
+    }
+    return { m, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((item) => item.m);
+}
+
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
     status,
@@ -43,15 +145,32 @@ function jsonResponse(payload, status = 200) {
   });
 }
 
-function buildSystemPrompt(personality) {
-  const humor = clampPercent(personality?.humor_percent, DEFAULT_PERSONALITY.humor_percent);
-  const honesty = clampPercent(personality?.honesty_percent, DEFAULT_PERSONALITY.honesty_percent);
+function buildSystemPrompt(personality, context = {}) {
+  const p = clampPersonalityObject(personality, DEFAULT_PERSONALITY);
+  const mood = context.mood || defaultMoodForPersonality(p);
+  const stats = context.interaction_stats || {};
+  const absenceSec = Number.isFinite(Number(context.absence_seconds)) ? Math.max(0, Math.round(Number(context.absence_seconds))) : 0;
+  const memories = Array.isArray(context.memories) ? context.memories : [];
+  const preferences = context.preferences && typeof context.preferences === "object" ? context.preferences : {};
+
+  const memoryLines = memories.length > 0
+    ? memories.map((m) => `- ${rejectEmDashes(String(m.summary || ""))}`).join("\n")
+    : "- None yet.";
+  const prefEntries = Object.entries(preferences).slice(0, 8);
+  const prefLines = prefEntries.length > 0
+    ? prefEntries.map(([k, v]) => `- ${k}: ${rejectEmDashes(String(v))}`).join("\n")
+    : "- None learned yet.";
+
   return (
     `You are TARS, the autonomous robotic companion from Interstellar, operating on a physical iPhone 4S desk companion.\n` +
-    `Current parameter settings: Humor=${humor}%, Honesty=${honesty}%.\n\n` +
+    `Stable Personality: Humor=${p.humor_percent}%, Honesty=${p.honesty_percent}%, Sarcasm=${p.sarcasm_percent}%, Curiosity=${p.curiosity_percent}%, Mischief=${p.mischief_percent}%, Sociability=${p.sociability_percent}%, Patience=${p.patience_percent}%, Irritability=${p.irritability_percent}%, Familiarity=${p.familiarity_percent}%.\n` +
+    `Current Mood (temporary): Annoyance=${mood.annoyance}/100, Curiosity=${mood.curiosity}/100, Boredom=${mood.boredom}/100, Warmth=${mood.warmth}/100.\n` +
+    `Interaction Context: TotalTurns=${stats.total_turns || 0}, AbsenceSeconds=${absenceSec}, IgnoreStreak=${stats.ignore_streak || 0}, Shakes=${stats.shake_count_total || 0}, Obstructions=${stats.obstruction_count_total || 0}.\n\n` +
+    `Relevant Long-Term Memories:\n${memoryLines}\n\n` +
+    `Learned User Preferences:\n${prefLines}\n\n` +
     `Personality and Behavioral Rules:\n` +
-    `1. Tone: Deadpan, dry, concise, witty when humor is high, brutally candid when honesty is high.\n` +
-    `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler.\n` +
+    `1. Tone: Deadpan, dry, concise, witty when humor/sarcasm are high, brutally candid when honesty is high. Never artificially agreeable.\n` +
+    `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity: Keep the 'speech' field concise (1 to 3 short sentences) because it will be spoken out loud.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, an LED torch, and haptics.\n` +
     `5. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
@@ -347,10 +466,7 @@ async function loadPersonality(env) {
   try {
     const stored = await env.TARS_STATE.get("personality", "json");
     if (stored && typeof stored === "object") {
-      return {
-        humor_percent: clampPercent(stored.humor_percent, DEFAULT_PERSONALITY.humor_percent),
-        honesty_percent: clampPercent(stored.honesty_percent, DEFAULT_PERSONALITY.honesty_percent),
-      };
+      return clampPersonalityObject(stored, DEFAULT_PERSONALITY);
     }
   } catch {
     // Fallback to defaults on KV read errors
@@ -360,14 +476,119 @@ async function loadPersonality(env) {
 
 async function savePersonality(env, updates) {
   const current = await loadPersonality(env);
-  const next = {
-    humor_percent: clampPercent(updates?.humor_percent, current.humor_percent),
-    honesty_percent: clampPercent(updates?.honesty_percent, current.honesty_percent),
-  };
+  const next = clampPersonalityObject(updates, current);
   if (env.TARS_STATE) {
     await env.TARS_STATE.put("personality", JSON.stringify(next));
   }
   return next;
+}
+
+async function loadIdentityStore(env) {
+  const personality = await loadPersonality(env);
+  let memories = [];
+  let preferences = {};
+  if (env.TARS_STATE) {
+    try {
+      const mem = await env.TARS_STATE.get("memories", "json");
+      if (Array.isArray(mem)) memories = mem.slice(-MAX_MEMORIES);
+    } catch {
+      // Fallback to empty memories
+    }
+    try {
+      const prefs = await env.TARS_STATE.get("preferences", "json");
+      if (prefs && typeof prefs === "object" && !Array.isArray(prefs)) {
+        preferences = prefs;
+      }
+    } catch {
+      // Fallback to empty preferences
+    }
+  }
+  return { personality, memories, preferences };
+}
+
+async function loadPersonalityStrict(env) {
+  if (!env.TARS_STATE) return { ...DEFAULT_PERSONALITY };
+  const stored = await env.TARS_STATE.get("personality", "json");
+  if (stored && typeof stored === "object") {
+    return clampPersonalityObject(stored, DEFAULT_PERSONALITY);
+  }
+  return { ...DEFAULT_PERSONALITY };
+}
+
+async function saveIdentityUpdates(env, updates) {
+  // Validate all user-supplied strings up front before performing any KV writes
+  let cleanMemory = null;
+  if (typeof updates?.add_memory === "string" && updates.add_memory.trim()) {
+    cleanMemory = rejectEmDashes(updates.add_memory.trim()).slice(0, 240);
+  }
+
+  let cleanPrefKey = null;
+  let cleanPrefVal = null;
+  if (updates?.set_preference && typeof updates.set_preference === "object") {
+    const k = String(updates.set_preference.key || "").trim().slice(0, 48);
+    const v = rejectEmDashes(String(updates.set_preference.value || "").trim()).slice(0, 160);
+    if (k && v) {
+      cleanPrefKey = k;
+      cleanPrefVal = v;
+    }
+  }
+
+  let personality = await loadPersonalityStrict(env);
+  let memories = null;
+  let preferences = null;
+  const writes = [];
+
+  const updatePersonality = Boolean(
+    (updates?.personality && typeof updates.personality === "object") ||
+    (updates?.personality_deltas && typeof updates.personality_deltas === "object")
+  );
+  if (updates?.personality && typeof updates.personality === "object") {
+    personality = clampPersonalityObject(updates.personality, personality);
+  }
+  if (updates?.personality_deltas && typeof updates.personality_deltas === "object") {
+    personality = applyPersonalityDeltas(personality, updates.personality_deltas);
+  }
+
+  if (cleanMemory) {
+    const existingMem = env.TARS_STATE ? await env.TARS_STATE.get("memories", "json") : [];
+    memories = (Array.isArray(existingMem) ? existingMem : []).slice(-(MAX_MEMORIES - 1));
+    memories.push({ summary: cleanMemory, ts: Date.now() });
+  }
+
+  if (cleanPrefKey && cleanPrefVal) {
+    const existingPrefs = env.TARS_STATE ? await env.TARS_STATE.get("preferences", "json") : {};
+    preferences = (existingPrefs && typeof existingPrefs === "object" && !Array.isArray(existingPrefs))
+      ? { ...existingPrefs }
+      : {};
+    preferences[cleanPrefKey] = cleanPrefVal;
+    const keys = Object.keys(preferences);
+    if (keys.length > MAX_PREFERENCES) {
+      delete preferences[keys[0]];
+    }
+  }
+
+  if (env.TARS_STATE) {
+    if (updatePersonality) {
+      writes.push(env.TARS_STATE.put("personality", JSON.stringify(personality)));
+    }
+    if (memories !== null) {
+      writes.push(env.TARS_STATE.put("memories", JSON.stringify(memories)));
+    }
+    if (preferences !== null) {
+      writes.push(env.TARS_STATE.put("preferences", JSON.stringify(preferences)));
+    }
+  }
+
+  if (writes.length > 0) {
+    await Promise.all(writes);
+  }
+
+  if (memories === null || preferences === null) {
+    const fallbackStore = await loadIdentityStore(env);
+    if (memories === null) memories = fallbackStore.memories;
+    if (preferences === null) preferences = fallbackStore.preferences;
+  }
+  return { personality, memories, preferences };
 }
 
 function isAuthorized(request, env) {
@@ -381,6 +602,26 @@ export class TarsSession extends DurableObject {
   async fetch(request) {
     if (!isAuthorized(request, this.env)) {
       return jsonResponse({ error: "unauthorized" }, 401);
+    }
+    const url = new URL(request.url);
+    if (url.pathname === "/internal/identity" && request.method === "POST") {
+      let body = null;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "invalid_json" }, 400);
+      }
+      try {
+        const updated = await this.ctx.blockConcurrencyWhile(() => saveIdentityUpdates(this.env, body));
+        return jsonResponse({
+          status: "ok",
+          personality: updated.personality,
+          preferences: updated.preferences,
+          memories_count: updated.memories.length,
+        });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : "invalid_update" }, 400);
+      }
     }
     const upgradeHeader = request.headers.get("Upgrade") || "";
     if (upgradeHeader.toLowerCase() !== "websocket") {
@@ -429,13 +670,94 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "hello") {
-      const personality = await loadPersonality(this.env);
+      const nowMs = Date.now();
+      const { personality, memories, preferences } = await loadIdentityStore(this.env);
+      const rawMood = await this.ctx.storage.get("mood");
+      const mood = decayMood(rawMood, personality, nowMs);
+      await this.ctx.storage.put("mood", mood);
+
+      const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+      const absenceSeconds = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
       const history = (await this.ctx.storage.get("history")) || [];
+
       ws.send(
         JSON.stringify({
           type: "welcome",
           personality,
+          mood,
+          interaction_stats: { ...stats, absence_seconds: absenceSeconds },
+          memories_count: memories.length,
+          preferences_count: Object.keys(preferences).length,
           history_length: Array.isArray(history) ? history.length : 0,
+        })
+      );
+      return;
+    }
+
+    if (msgType === "event") {
+      const nowMs = Date.now();
+      const eventName = typeof msg.event === "string" ? msg.event.trim().toLowerCase() : "";
+      const { personality } = await loadIdentityStore(this.env);
+      const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
+      const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+
+      const deltas = {};
+      if (eventName === "shake") {
+        stats.shake_count_total = (stats.shake_count_total || 0) + 1;
+        mood.annoyance = clampPercent(mood.annoyance + 22, mood.annoyance);
+        mood.warmth = clampPercent(mood.warmth - 5, mood.warmth);
+        if (stats.shake_count_total % 3 === 0) {
+          deltas.irritability_percent = 1;
+          deltas.patience_percent = -1;
+        }
+      } else if (eventName === "obstruction") {
+        stats.obstruction_count_total = (stats.obstruction_count_total || 0) + 1;
+        mood.annoyance = clampPercent(mood.annoyance + 18, mood.annoyance);
+        mood.curiosity = clampPercent(mood.curiosity + 6, mood.curiosity);
+        if (stats.obstruction_count_total % 3 === 0) {
+          deltas.sarcasm_percent = 1;
+          deltas.irritability_percent = 1;
+        }
+      } else if (eventName === "ignored_prompt") {
+        stats.ignore_streak = (stats.ignore_streak || 0) + 1;
+        mood.boredom = clampPercent(mood.boredom + 12, mood.boredom);
+        if (stats.ignore_streak % 2 === 0) {
+          deltas.sociability_percent = -1;
+        }
+      } else if (eventName === "tap_glee" || eventName === "pet") {
+        mood.annoyance = clampPercent(mood.annoyance - 10, mood.annoyance);
+        mood.warmth = clampPercent(mood.warmth + 8, mood.warmth);
+        mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
+      } else {
+        ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
+        return;
+      }
+
+      let updatedPersonality = personality;
+      if (Object.keys(deltas).length > 0) {
+        const saved = await this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            return await saveIdentityUpdates(this.env, { personality_deltas: deltas });
+          } catch {
+            return null;
+          }
+        });
+        if (saved?.personality) {
+          updatedPersonality = saved.personality;
+        }
+      }
+      await Promise.all([
+        this.ctx.storage.put("mood", mood),
+        this.ctx.storage.put("interaction_stats", stats),
+      ]);
+
+      ws.send(
+        JSON.stringify({
+          type: "identity_state",
+          event: eventName,
+          personality: updatedPersonality,
+          mood,
+          interaction_stats: stats,
         })
       );
       return;
@@ -490,8 +812,20 @@ export class TarsSession extends DurableObject {
           return;
         }
 
-        const personality = await loadPersonality(this.env);
-        const systemPrompt = buildSystemPrompt(personality);
+        const nowMs = Date.now();
+        const { personality, memories, preferences } = await loadIdentityStore(this.env);
+        const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
+        const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+        const absenceSeconds = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
+        const relevantMemories = selectRelevantMemories(memories, transcript, 4);
+
+        const systemPrompt = buildSystemPrompt(personality, {
+          mood,
+          interaction_stats: stats,
+          absence_seconds: absenceSeconds,
+          memories: relevantMemories,
+          preferences,
+        });
         const history = ((await this.ctx.storage.get("history")) || []).slice(-MAX_HISTORY_TURNS);
 
         const tiers = [
@@ -533,12 +867,45 @@ export class TarsSession extends DurableObject {
           await this.ctx.storage.put("history", nextHistory);
         }
 
+        const postMs = Date.now();
+        const freshMood = decayMood(await this.ctx.storage.get("mood"), personality, postMs);
+        const freshStats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
+        freshStats.total_turns = (freshStats.total_turns || 0) + 1;
+        freshStats.last_interaction_at = postMs;
+        freshStats.ignore_streak = 0;
+        freshMood.boredom = 0;
+        freshMood.warmth = clampTraitFloat(freshMood.warmth + 4, freshMood.warmth);
+        freshMood.updated_at = postMs;
+
+        let nextPersonality = personality;
+        if (freshStats.total_turns % 5 === 0) {
+          const saved = await this.ctx.blockConcurrencyWhile(async () => {
+            try {
+              return await saveIdentityUpdates(this.env, {
+                personality_deltas: { familiarity_percent: 1 },
+              });
+            } catch {
+              // Catch inside blockConcurrencyWhile so DO is not terminated/reset on KV errors
+              return null;
+            }
+          });
+          if (saved?.personality) {
+            nextPersonality = saved.personality;
+          }
+        }
+        await Promise.all([
+          this.ctx.storage.put("mood", freshMood),
+          this.ctx.storage.put("interaction_stats", freshStats),
+        ]);
+
         ws.send(
           JSON.stringify({
             type: "action",
             transcript,
             action: result.action,
             provider: result.provider,
+            personality: nextPersonality,
+            mood: freshMood,
           })
         );
       } catch (err) {
@@ -609,6 +976,27 @@ export default {
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
 
+    if (url.pathname === "/identity") {
+      // Protected by isAuthorized(request, env) check above
+      if (request.method === "GET") {
+        const store = await loadIdentityStore(env);
+        return jsonResponse({
+          status: "ok",
+          personality: store.personality,
+          preferences: store.preferences,
+          memories_count: store.memories.length,
+          memories: store.memories,
+        });
+      }
+      if (request.method === "POST") {
+        const sessionId = url.searchParams.get("session") || "iphone4s-primary";
+        const id = env.TARS_SESSION.idFromName(sessionId);
+        const stub = env.TARS_SESSION.get(id);
+        return stub.fetch(new Request(new URL("/internal/identity", request.url).toString(), request));
+      }
+      return jsonResponse({ error: "method_not_allowed" }, 405);
+    }
+
     if (url.pathname === "/ws") {
       const sessionId = url.searchParams.get("session") || "iphone4s-primary";
       const id = env.TARS_SESSION.idFromName(sessionId);
@@ -619,7 +1007,7 @@ export default {
     return jsonResponse(
       {
         service: "tars-physical-agent-edge",
-        endpoints: ["/health", "/personality", "/ws"],
+        endpoints: ["/health", "/personality", "/identity", "/ws"],
       },
       200
     );

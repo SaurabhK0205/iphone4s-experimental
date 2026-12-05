@@ -1212,6 +1212,11 @@ static volatile int32_t s_activeProximityGen = 0;
     NSString *_edgeLastSpeech;
     NSString *_edgeLastProvider;
     NSUInteger _edgeSessionGen;
+
+    // Persistent Identity Offline Cache
+    NSDictionary *_cachedPersonality;
+    NSDictionary *_cachedMood;
+    NSTimeInterval _identitySyncedAt;
 }
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
@@ -1553,12 +1558,37 @@ static volatile int32_t s_activeProximityGen = 0;
         if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
             edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
         }
-        NSString *urlCopy = [[edgeURL copy] autorelease];
-        NSString *tokCopy = [[edgeToken copy] autorelease];
+        NSDictionary *cachedIdentity = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist"];
+        NSDictionary *cachedPers = [cachedIdentity objectForKey:@"personality"];
+        NSDictionary *cachedMood = [cachedIdentity objectForKey:@"mood"];
+        NSNumber *cachedSync = [cachedIdentity objectForKey:@"synced_at"];
+        if (![cachedPers isKindOfClass:[NSDictionary class]]) cachedPers = nil;
+        if (![cachedMood isKindOfClass:[NSDictionary class]]) cachedMood = nil;
+        NSTimeInterval cachedSyncVal = [cachedSync respondsToSelector:@selector(doubleValue)] ? [cachedSync doubleValue] : 0.0;
+
+        NSString *urlCopy = [edgeURL copy];
+        NSString *tokCopy = [edgeToken copy];
+        NSDictionary *persCopy = [cachedPers copy];
+        NSDictionary *moodCopy = [cachedMood copy];
         dispatch_async(dispatch_get_main_queue(), ^{
+            @synchronized(self) {
+                if (!self->_cachedPersonality && persCopy) {
+                    self->_cachedPersonality = [persCopy retain];
+                }
+                if (!self->_cachedMood && moodCopy) {
+                    self->_cachedMood = [moodCopy retain];
+                }
+                if (self->_identitySyncedAt == 0.0 && cachedSyncVal > 0.0) {
+                    self->_identitySyncedAt = cachedSyncVal;
+                }
+            }
             if (self->_edgeSessionGen == 0) {
                 [self connectEdgeURL:urlCopy token:tokCopy];
             }
+            [urlCopy release];
+            [tokCopy release];
+            [persCopy release];
+            [moodCopy release];
         });
     });
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -3603,13 +3633,68 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (NSDictionary *)getEdgeStatus {
     NSDictionary *snap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
+    NSDictionary *persCopy = nil;
+    NSDictionary *moodCopy = nil;
+    NSTimeInterval syncedAt = 0.0;
+    @synchronized(self) {
+        persCopy = _cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{};
+        moodCopy = _cachedMood ? [[_cachedMood copy] autorelease] : @{};
+        syncedAt = _identitySyncedAt;
+    }
     return @{
         @"connected": (snap ? [snap objectForKey:@"connected"] : @(NO)),
         @"endpoint": (snap ? [snap objectForKey:@"endpoint"] : @""),
         @"last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
         @"last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
-        @"last_error": (snap ? [snap objectForKey:@"last_error"] : @"")
+        @"last_error": (snap ? [snap objectForKey:@"last_error"] : @""),
+        @"identity_cached": @([persCopy count] > 0),
+        @"personality": persCopy,
+        @"mood": moodCopy,
+        @"identity_synced_at": @(syncedAt)
     };
+}
+
+- (void)updateCachedIdentityFromPayload:(NSDictionary *)payload {
+    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    id pers = [payload objectForKey:@"personality"];
+    id mood = [payload objectForKey:@"mood"];
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+
+    @synchronized(self) {
+        BOOL changed = NO;
+        if ([pers isKindOfClass:[NSDictionary class]]) {
+            [_cachedPersonality release];
+            _cachedPersonality = [pers copy];
+            changed = YES;
+        }
+        if ([mood isKindOfClass:[NSDictionary class]]) {
+            [_cachedMood release];
+            _cachedMood = [mood copy];
+            changed = YES;
+        }
+        if (!changed) return;
+
+        _identitySyncedAt = [[NSDate date] timeIntervalSince1970];
+        if (_cachedPersonality) [snapshot setObject:_cachedPersonality forKey:@"personality"];
+        if (_cachedMood) [snapshot setObject:_cachedMood forKey:@"mood"];
+        [snapshot setObject:@(_identitySyncedAt) forKey:@"synced_at"];
+    }
+
+    NSDictionary *snapshotCopy = [snapshot copy];
+    static dispatch_queue_t s_identityWriteQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_identityWriteQueue = dispatch_queue_create("com.physicalagent.identity.write", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(s_identityWriteQueue, ^{
+        @autoreleasepool {
+            BOOL ok = [snapshotCopy writeToFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist" atomically:YES];
+            if (!ok) {
+                NSLog(@"[IdentityCache] Failed to write identity snapshot plist");
+            }
+            [snapshotCopy release];
+        }
+    });
 }
 
 - (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera {
@@ -3699,8 +3784,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSString *msgType = [json objectForKey:@"type"];
     if (![msgType isKindOfClass:[NSString class]]) return;
 
-    if ([msgType isEqualToString:@"welcome"]) {
-        NSLog(@"[EdgeWS] Session ready: %@", json);
+    if ([msgType isEqualToString:@"welcome"] ||
+        [msgType isEqualToString:@"identity_state"] ||
+        [msgType isEqualToString:@"personality_updated"]) {
+        [self updateCachedIdentityFromPayload:json];
+        NSLog(@"[EdgeWS] Identity state synced (%@)", msgType);
         return;
     }
 
@@ -3715,6 +3803,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 
     if ([msgType isEqualToString:@"action"]) {
+        [self updateCachedIdentityFromPayload:json];
         NSDictionary *action = [json objectForKey:@"action"];
         if (![action isKindOfClass:[NSDictionary class]]) return;
 
@@ -3813,6 +3902,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
     CGAffineTransform vt = self.view.transform;
     NSDictionary *edgeSnap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
+    NSDictionary *persCopy = nil;
+    NSDictionary *moodCopy = nil;
+    NSTimeInterval syncedAt = 0.0;
+    @synchronized(self) {
+        persCopy = _cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{};
+        moodCopy = _cachedMood ? [[_cachedMood copy] autorelease] : @{};
+        syncedAt = _identitySyncedAt;
+    }
     return @{
         @"device": @"iPhone 4S (N94AP)",
         @"os": @"iOS 6.1.3 (10B329)",
@@ -3872,7 +3969,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"edge_endpoint": (edgeSnap ? [edgeSnap objectForKey:@"endpoint"] : @""),
         @"edge_last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
         @"edge_last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
-        @"edge_last_error": (edgeSnap ? [edgeSnap objectForKey:@"last_error"] : @"")
+        @"edge_last_error": (edgeSnap ? [edgeSnap objectForKey:@"last_error"] : @""),
+        @"identity_cached": @([persCopy count] > 0),
+        @"personality": persCopy,
+        @"mood": moodCopy,
+        @"identity_synced_at": @(syncedAt)
     };
 }
 
@@ -3959,6 +4060,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _edgeLastSpeech = nil;
     [_edgeLastProvider release];
     _edgeLastProvider = nil;
+    [_cachedPersonality release];
+    _cachedPersonality = nil;
+    [_cachedMood release];
+    _cachedMood = nil;
     [_clockTimer invalidate];
     [_blinkTimer invalidate];
     [_saccadeTimer invalidate];
