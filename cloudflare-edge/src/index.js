@@ -720,7 +720,9 @@ export class TarsSession extends DurableObject {
 
       let updatedPersonality = personality;
       if (Object.keys(deltas).length > 0) {
-        const saved = await saveIdentityUpdates(this.env, { personality_deltas: deltas });
+        const saved = await this.ctx.blockConcurrencyWhile(() =>
+          saveIdentityUpdates(this.env, { personality_deltas: deltas })
+        );
         updatedPersonality = saved.personality;
       }
       await Promise.all([
@@ -857,9 +859,11 @@ export class TarsSession extends DurableObject {
         let nextPersonality = personality;
         if (freshStats.total_turns % 5 === 0) {
           try {
-            const saved = await saveIdentityUpdates(this.env, {
-              personality_deltas: { familiarity_percent: 1 },
-            });
+            const saved = await this.ctx.blockConcurrencyWhile(() =>
+              saveIdentityUpdates(this.env, {
+                personality_deltas: { familiarity_percent: 1 },
+              })
+            );
             nextPersonality = saved.personality;
           } catch {
             // Preserve action delivery even if KV familiarity update fails
@@ -949,6 +953,7 @@ export default {
     }
 
     if (url.pathname === "/identity") {
+      // Protected by isAuthorized(request, env) check above
       if (request.method === "GET") {
         const store = await loadIdentityStore(env);
         return jsonResponse({
