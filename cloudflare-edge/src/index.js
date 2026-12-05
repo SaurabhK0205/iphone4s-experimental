@@ -588,6 +588,26 @@ export class TarsSession extends DurableObject {
     if (!isAuthorized(request, this.env)) {
       return jsonResponse({ error: "unauthorized" }, 401);
     }
+    const url = new URL(request.url);
+    if (url.pathname === "/internal/identity" && request.method === "POST") {
+      let body = null;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "invalid_json" }, 400);
+      }
+      try {
+        const updated = await this.ctx.blockConcurrencyWhile(() => saveIdentityUpdates(this.env, body));
+        return jsonResponse({
+          status: "ok",
+          personality: updated.personality,
+          preferences: updated.preferences,
+          memories_count: updated.memories.length,
+        });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : "invalid_update" }, 400);
+      }
+    }
     const upgradeHeader = request.headers.get("Upgrade") || "";
     if (upgradeHeader.toLowerCase() !== "websocket") {
       return jsonResponse({ error: "Expected Upgrade: websocket" }, 426);
@@ -940,23 +960,10 @@ export default {
         });
       }
       if (request.method === "POST") {
-        let body = null;
-        try {
-          body = await request.json();
-        } catch {
-          return jsonResponse({ error: "invalid_json" }, 400);
-        }
-        try {
-          const updated = await saveIdentityUpdates(env, body);
-          return jsonResponse({
-            status: "ok",
-            personality: updated.personality,
-            preferences: updated.preferences,
-            memories_count: updated.memories.length,
-          });
-        } catch (err) {
-          return jsonResponse({ error: err instanceof Error ? err.message : "invalid_update" }, 400);
-        }
+        const sessionId = url.searchParams.get("session") || "iphone4s-primary";
+        const id = env.TARS_SESSION.idFromName(sessionId);
+        const stub = env.TARS_SESSION.get(id);
+        return stub.fetch(new Request(new URL("/internal/identity", request.url).toString(), request));
       }
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
