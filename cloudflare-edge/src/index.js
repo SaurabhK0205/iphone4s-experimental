@@ -30,6 +30,20 @@ const MAX_HISTORY_TURNS = 10;
 const MAX_AUDIO_B64_CHARS = 20 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = 14 * 1024 * 1024;
 
+function clampPercent(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function rejectEmDashes(text) {
+  if (typeof text !== "string") return "";
+  if (/[\u2014\u2013]/.test(text)) {
+    throw new Error("Model output contained banned em-dash character");
+  }
+  return text;
+}
+
 function defaultMoodForPersonality(personality, nowMs = Date.now()) {
   const curiosityBase = clampPercent((personality?.curiosity_percent ?? 65) * 0.5, 32);
   const warmthBase = clampPercent((personality?.familiarity_percent ?? 20) * 0.6, 12);
@@ -119,20 +133,6 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
   });
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, limit).map((item) => item.m);
-}
-
-function clampPercent(val, fallback) {
-  const n = Number(val);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(100, Math.round(n)));
-}
-
-function rejectEmDashes(text) {
-  if (typeof text !== "string") return "";
-  if (/[\u2014\u2013]/.test(text)) {
-    throw new Error("Model output contained banned em-dash character");
-  }
-  return text;
 }
 
 function jsonResponse(payload, status = 200) {
