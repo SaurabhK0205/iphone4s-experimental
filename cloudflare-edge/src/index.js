@@ -516,6 +516,23 @@ async function loadPersonalityStrict(env) {
 }
 
 async function saveIdentityUpdates(env, updates) {
+  // Validate all user-supplied strings up front before performing any KV writes
+  let cleanMemory = null;
+  if (typeof updates?.add_memory === "string" && updates.add_memory.trim()) {
+    cleanMemory = rejectEmDashes(updates.add_memory.trim()).slice(0, 240);
+  }
+
+  let cleanPrefKey = null;
+  let cleanPrefVal = null;
+  if (updates?.set_preference && typeof updates.set_preference === "object") {
+    const k = String(updates.set_preference.key || "").trim().slice(0, 48);
+    const v = rejectEmDashes(String(updates.set_preference.value || "").trim()).slice(0, 160);
+    if (k && v) {
+      cleanPrefKey = k;
+      cleanPrefVal = v;
+    }
+  }
+
   let personality = await loadPersonalityStrict(env);
   let memories = null;
   let preferences = null;
@@ -531,36 +548,34 @@ async function saveIdentityUpdates(env, updates) {
   if (updates?.personality_deltas && typeof updates.personality_deltas === "object") {
     personality = applyPersonalityDeltas(personality, updates.personality_deltas);
   }
-  if (updatePersonality && env.TARS_STATE) {
-    writes.push(env.TARS_STATE.put("personality", JSON.stringify(personality)));
-  }
 
-  if (typeof updates?.add_memory === "string" && updates.add_memory.trim()) {
-    const clean = rejectEmDashes(updates.add_memory.trim()).slice(0, 240);
+  if (cleanMemory) {
     const existingMem = env.TARS_STATE ? await env.TARS_STATE.get("memories", "json") : [];
     memories = (Array.isArray(existingMem) ? existingMem : []).slice(-(MAX_MEMORIES - 1));
-    memories.push({ summary: clean, ts: Date.now() });
-    if (env.TARS_STATE) {
-      writes.push(env.TARS_STATE.put("memories", JSON.stringify(memories)));
+    memories.push({ summary: cleanMemory, ts: Date.now() });
+  }
+
+  if (cleanPrefKey && cleanPrefVal) {
+    const existingPrefs = env.TARS_STATE ? await env.TARS_STATE.get("preferences", "json") : {};
+    preferences = (existingPrefs && typeof existingPrefs === "object" && !Array.isArray(existingPrefs))
+      ? { ...existingPrefs }
+      : {};
+    preferences[cleanPrefKey] = cleanPrefVal;
+    const keys = Object.keys(preferences);
+    if (keys.length > MAX_PREFERENCES) {
+      delete preferences[keys[0]];
     }
   }
 
-  if (updates?.set_preference && typeof updates.set_preference === "object") {
-    const k = String(updates.set_preference.key || "").trim().slice(0, 48);
-    const v = rejectEmDashes(String(updates.set_preference.value || "").trim()).slice(0, 160);
-    if (k && v) {
-      const existingPrefs = env.TARS_STATE ? await env.TARS_STATE.get("preferences", "json") : {};
-      preferences = (existingPrefs && typeof existingPrefs === "object" && !Array.isArray(existingPrefs))
-        ? { ...existingPrefs }
-        : {};
-      preferences[k] = v;
-      const keys = Object.keys(preferences);
-      if (keys.length > MAX_PREFERENCES) {
-        delete preferences[keys[0]];
-      }
-      if (env.TARS_STATE) {
-        writes.push(env.TARS_STATE.put("preferences", JSON.stringify(preferences)));
-      }
+  if (env.TARS_STATE) {
+    if (updatePersonality) {
+      writes.push(env.TARS_STATE.put("personality", JSON.stringify(personality)));
+    }
+    if (memories !== null) {
+      writes.push(env.TARS_STATE.put("memories", JSON.stringify(memories)));
+    }
+    if (preferences !== null) {
+      writes.push(env.TARS_STATE.put("preferences", JSON.stringify(preferences)));
     }
   }
 
@@ -720,10 +735,16 @@ export class TarsSession extends DurableObject {
 
       let updatedPersonality = personality;
       if (Object.keys(deltas).length > 0) {
-        const saved = await this.ctx.blockConcurrencyWhile(() =>
-          saveIdentityUpdates(this.env, { personality_deltas: deltas })
-        );
-        updatedPersonality = saved.personality;
+        const saved = await this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            return await saveIdentityUpdates(this.env, { personality_deltas: deltas });
+          } catch {
+            return null;
+          }
+        });
+        if (saved?.personality) {
+          updatedPersonality = saved.personality;
+        }
       }
       await Promise.all([
         this.ctx.storage.put("mood", mood),
@@ -858,15 +879,18 @@ export class TarsSession extends DurableObject {
 
         let nextPersonality = personality;
         if (freshStats.total_turns % 5 === 0) {
-          try {
-            const saved = await this.ctx.blockConcurrencyWhile(() =>
-              saveIdentityUpdates(this.env, {
+          const saved = await this.ctx.blockConcurrencyWhile(async () => {
+            try {
+              return await saveIdentityUpdates(this.env, {
                 personality_deltas: { familiarity_percent: 1 },
-              })
-            );
+              });
+            } catch {
+              // Catch inside blockConcurrencyWhile so DO is not terminated/reset on KV errors
+              return null;
+            }
+          });
+          if (saved?.personality) {
             nextPersonality = saved.personality;
-          } catch {
-            // Preserve action delivery even if KV familiarity update fails
           }
         }
         await Promise.all([
