@@ -28,27 +28,48 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
+const MAX_DIFF_CHARS = 300000;
+const EVENT_NAME = process.env.GITHUB_EVENT_NAME || 'pull_request';
 let diff = '';
-try {
-  const diffRes = await fetch(`https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}`, {
-    headers: {
-      'Authorization': `Bearer ${GITHUB_TOKEN}`,
-      'Accept': 'application/vnd.github.v3.diff',
-      'User-Agent': 'PhysicalAgent-CI'
-    }
-  });
-  if (diffRes.ok) {
-    diff = await diffRes.text();
-  } else {
-    throw new Error(`GitHub API diff returned HTTP ${diffRes.status}`);
-  }
-} catch (apiErr) {
-  console.warn('API diff fetch failed, falling back to local git diff:', apiErr.message || apiErr);
+
+if (EVENT_NAME !== 'pull_request_target') {
   try {
     execSync(`git fetch origin ${BASE_REF}:${BASE_REF} --depth=100`, { stdio: 'inherit' });
-    diff = execSync(`git diff ${BASE_REF}...HEAD`, { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 });
-  } catch (err) {
-    console.error('Failed to compute git diff:', err);
+    for (const ctxLines of [20, 10, 3]) {
+      const candidate = execSync(`git diff -U${ctxLines} ${BASE_REF}...HEAD`, {
+        encoding: 'utf-8',
+        maxBuffer: 10 * 1024 * 1024
+      });
+      diff = candidate;
+      if (candidate.length <= MAX_DIFF_CHARS) {
+        console.log(`Using local git diff with -U${ctxLines} context (${candidate.length} bytes)`);
+        break;
+      }
+      console.warn(`git diff -U${ctxLines} (${candidate.length} chars) exceeds ${MAX_DIFF_CHARS}; narrowing context.`);
+    }
+  } catch (gitErr) {
+    console.warn('Local -U20 git diff failed, falling back to GitHub API diff:', gitErr.message || gitErr);
+    diff = '';
+  }
+}
+
+if (!diff.trim()) {
+  try {
+    const diffRes = await fetch(`https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}`, {
+      headers: {
+        'Authorization': `Bearer ${GITHUB_TOKEN}`,
+        'Accept': 'application/vnd.github.v3.diff',
+        'User-Agent': 'PhysicalAgent-CI'
+      },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (diffRes.ok) {
+      diff = await diffRes.text();
+    } else {
+      throw new Error(`GitHub API diff returned HTTP ${diffRes.status}`);
+    }
+  } catch (apiErr) {
+    console.error('Failed to fetch PR diff:', apiErr.message || apiErr);
     process.exit(1);
   }
 }
@@ -148,7 +169,6 @@ async function postCommentWithRetry(commentUrl, body, retries = 3) {
   return false;
 }
 
-const MAX_DIFF_CHARS = 300000;
 if (diff.length > MAX_DIFF_CHARS) {
   const commentUrl = `https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/comments`;
   const errMsg = `### NVIDIA Nemotron 3 Ultra 550B Audit Failed\n\n**Verdict**: REQUEST_CHANGES\n\n#### Diff Exceeds Safety Limit\nThe pull request diff size (${diff.length} characters) exceeds the maximum review limit of ${MAX_DIFF_CHARS} characters. Reviewing truncated diffs is unsafe and strictly prohibited by repository gating rules. Please split this pull request into smaller, reviewable units.`;
