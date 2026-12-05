@@ -1566,10 +1566,10 @@ static volatile int32_t s_activeProximityGen = 0;
         if (![cachedMood isKindOfClass:[NSDictionary class]]) cachedMood = nil;
         NSTimeInterval cachedSyncVal = [cachedSync respondsToSelector:@selector(doubleValue)] ? [cachedSync doubleValue] : 0.0;
 
-        NSString *urlCopy = [[edgeURL copy] autorelease];
-        NSString *tokCopy = [[edgeToken copy] autorelease];
-        NSDictionary *persCopy = [[cachedPers copy] autorelease];
-        NSDictionary *moodCopy = [[cachedMood copy] autorelease];
+        NSString *urlCopy = [edgeURL copy];
+        NSString *tokCopy = [edgeToken copy];
+        NSDictionary *persCopy = [cachedPers copy];
+        NSDictionary *moodCopy = [cachedMood copy];
         dispatch_async(dispatch_get_main_queue(), ^{
             @synchronized(self) {
                 if (!self->_cachedPersonality && persCopy) {
@@ -1585,6 +1585,10 @@ static volatile int32_t s_activeProximityGen = 0;
             if (self->_edgeSessionGen == 0) {
                 [self connectEdgeURL:urlCopy token:tokCopy];
             }
+            [urlCopy release];
+            [tokCopy release];
+            [persCopy release];
+            [moodCopy release];
         });
     });
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -3676,14 +3680,20 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [snapshot setObject:@(_identitySyncedAt) forKey:@"synced_at"];
     }
 
-    NSDictionary *snapshotCopy = [[snapshot copy] autorelease];
+    NSDictionary *snapshotCopy = [snapshot copy];
     static dispatch_queue_t s_identityWriteQueue = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         s_identityWriteQueue = dispatch_queue_create("com.physicalagent.identity.write", DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(s_identityWriteQueue, ^{
-        [snapshotCopy writeToFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist" atomically:YES];
+        @autoreleasepool {
+            BOOL ok = [snapshotCopy writeToFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist" atomically:YES];
+            if (!ok) {
+                NSLog(@"[IdentityCache] Failed to write identity snapshot plist");
+            }
+            [snapshotCopy release];
+        }
     });
 }
 
