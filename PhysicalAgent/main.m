@@ -1571,14 +1571,16 @@ static volatile int32_t s_activeProximityGen = 0;
         NSDictionary *persCopy = [[cachedPers copy] autorelease];
         NSDictionary *moodCopy = [[cachedMood copy] autorelease];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!self->_cachedPersonality && persCopy) {
-                self->_cachedPersonality = [persCopy retain];
-            }
-            if (!self->_cachedMood && moodCopy) {
-                self->_cachedMood = [moodCopy retain];
-            }
-            if (self->_identitySyncedAt == 0.0 && cachedSyncVal > 0.0) {
-                self->_identitySyncedAt = cachedSyncVal;
+            @synchronized(self) {
+                if (!self->_cachedPersonality && persCopy) {
+                    self->_cachedPersonality = [persCopy retain];
+                }
+                if (!self->_cachedMood && moodCopy) {
+                    self->_cachedMood = [moodCopy retain];
+                }
+                if (self->_identitySyncedAt == 0.0 && cachedSyncVal > 0.0) {
+                    self->_identitySyncedAt = cachedSyncVal;
+                }
             }
             if (self->_edgeSessionGen == 0) {
                 [self connectEdgeURL:urlCopy token:tokCopy];
@@ -3627,16 +3629,24 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (NSDictionary *)getEdgeStatus {
     NSDictionary *snap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
+    NSDictionary *persCopy = nil;
+    NSDictionary *moodCopy = nil;
+    NSTimeInterval syncedAt = 0.0;
+    @synchronized(self) {
+        persCopy = _cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{};
+        moodCopy = _cachedMood ? [[_cachedMood copy] autorelease] : @{};
+        syncedAt = _identitySyncedAt;
+    }
     return @{
         @"connected": (snap ? [snap objectForKey:@"connected"] : @(NO)),
         @"endpoint": (snap ? [snap objectForKey:@"endpoint"] : @""),
         @"last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
         @"last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
         @"last_error": (snap ? [snap objectForKey:@"last_error"] : @""),
-        @"identity_cached": @(_cachedPersonality != nil),
-        @"personality": (_cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{}),
-        @"mood": (_cachedMood ? [[_cachedMood copy] autorelease] : @{}),
-        @"identity_synced_at": @(_identitySyncedAt)
+        @"identity_cached": @([persCopy count] > 0),
+        @"personality": persCopy,
+        @"mood": moodCopy,
+        @"identity_synced_at": @(syncedAt)
     };
 }
 
@@ -3644,28 +3654,35 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (![payload isKindOfClass:[NSDictionary class]]) return;
     id pers = [payload objectForKey:@"personality"];
     id mood = [payload objectForKey:@"mood"];
-    BOOL changed = NO;
-
-    if ([pers isKindOfClass:[NSDictionary class]]) {
-        [_cachedPersonality release];
-        _cachedPersonality = [pers copy];
-        changed = YES;
-    }
-    if ([mood isKindOfClass:[NSDictionary class]]) {
-        [_cachedMood release];
-        _cachedMood = [mood copy];
-        changed = YES;
-    }
-    if (!changed) return;
-
-    _identitySyncedAt = [[NSDate date] timeIntervalSince1970];
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
-    if (_cachedPersonality) [snapshot setObject:_cachedPersonality forKey:@"personality"];
-    if (_cachedMood) [snapshot setObject:_cachedMood forKey:@"mood"];
-    [snapshot setObject:@(_identitySyncedAt) forKey:@"synced_at"];
-    NSDictionary *snapshotCopy = [[snapshot copy] autorelease];
 
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    @synchronized(self) {
+        BOOL changed = NO;
+        if ([pers isKindOfClass:[NSDictionary class]]) {
+            [_cachedPersonality release];
+            _cachedPersonality = [pers copy];
+            changed = YES;
+        }
+        if ([mood isKindOfClass:[NSDictionary class]]) {
+            [_cachedMood release];
+            _cachedMood = [mood copy];
+            changed = YES;
+        }
+        if (!changed) return;
+
+        _identitySyncedAt = [[NSDate date] timeIntervalSince1970];
+        if (_cachedPersonality) [snapshot setObject:_cachedPersonality forKey:@"personality"];
+        if (_cachedMood) [snapshot setObject:_cachedMood forKey:@"mood"];
+        [snapshot setObject:@(_identitySyncedAt) forKey:@"synced_at"];
+    }
+
+    NSDictionary *snapshotCopy = [[snapshot copy] autorelease];
+    static dispatch_queue_t s_identityWriteQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_identityWriteQueue = dispatch_queue_create("com.physicalagent.identity.write", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(s_identityWriteQueue, ^{
         [snapshotCopy writeToFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist" atomically:YES];
     });
 }
@@ -3875,6 +3892,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
     CGAffineTransform vt = self.view.transform;
     NSDictionary *edgeSnap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
+    NSDictionary *persCopy = nil;
+    NSDictionary *moodCopy = nil;
+    NSTimeInterval syncedAt = 0.0;
+    @synchronized(self) {
+        persCopy = _cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{};
+        moodCopy = _cachedMood ? [[_cachedMood copy] autorelease] : @{};
+        syncedAt = _identitySyncedAt;
+    }
     return @{
         @"device": @"iPhone 4S (N94AP)",
         @"os": @"iOS 6.1.3 (10B329)",
@@ -3935,10 +3960,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"edge_last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
         @"edge_last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
         @"edge_last_error": (edgeSnap ? [edgeSnap objectForKey:@"last_error"] : @""),
-        @"identity_cached": @(_cachedPersonality != nil),
-        @"personality": (_cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{}),
-        @"mood": (_cachedMood ? [[_cachedMood copy] autorelease] : @{}),
-        @"identity_synced_at": @(_identitySyncedAt)
+        @"identity_cached": @([persCopy count] > 0),
+        @"personality": persCopy,
+        @"mood": moodCopy,
+        @"identity_synced_at": @(syncedAt)
     };
 }
 

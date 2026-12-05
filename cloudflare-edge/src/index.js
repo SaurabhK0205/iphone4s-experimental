@@ -53,22 +53,28 @@ function defaultInteractionStats(nowMs = Date.now()) {
   };
 }
 
+function clampTraitFloat(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
+}
+
 function decayMood(mood, personality, nowMs = Date.now()) {
   const base = defaultMoodForPersonality(personality, nowMs);
   if (!mood || typeof mood !== "object") return base;
   const prevMs = Number.isFinite(Number(mood.updated_at)) ? Number(mood.updated_at) : nowMs;
   const elapsedMin = Math.max(0, (nowMs - prevMs) / 60000);
   const moveToward = (val, target, ratePerMin) => {
-    const num = clampPercent(val, target);
+    const num = clampTraitFloat(val, target);
     const step = elapsedMin * ratePerMin;
-    if (num > target) return Math.max(target, Math.round(num - step));
-    if (num < target) return Math.min(target, Math.round(num + step));
+    if (num > target) return Math.max(target, Math.round((num - step) * 100) / 100);
+    if (num < target) return Math.min(target, Math.round((num + step) * 100) / 100);
     return num;
   };
   return {
     annoyance: moveToward(mood.annoyance, 0, 2.5),
     curiosity: moveToward(mood.curiosity, base.curiosity, 1.0),
-    boredom: Math.min(70, Math.round(clampPercent(mood.boredom, base.boredom) + elapsedMin * 0.5)),
+    boredom: Math.min(70, Math.round((clampTraitFloat(mood.boredom, base.boredom) + elapsedMin * 0.5) * 100) / 100),
     warmth: moveToward(mood.warmth, base.warmth, 0.8),
     updated_at: nowMs,
   };
@@ -157,7 +163,7 @@ function buildSystemPrompt(personality, context = {}) {
 
   return (
     `You are TARS, the autonomous robotic companion from Interstellar, operating on a physical iPhone 4S desk companion.\n` +
-    `Stable Personality: Humor=${p.humor_percent}%, Honesty=${p.honesty_percent}%, Sarcasm=${p.sarcasm_percent}%, Curiosity=${p.curiosity_percent}%, Mischief=${p.mischief_percent}%, Patience=${p.patience_percent}%, Irritability=${p.irritability_percent}%, Familiarity=${p.familiarity_percent}%.\n` +
+    `Stable Personality: Humor=${p.humor_percent}%, Honesty=${p.honesty_percent}%, Sarcasm=${p.sarcasm_percent}%, Curiosity=${p.curiosity_percent}%, Mischief=${p.mischief_percent}%, Sociability=${p.sociability_percent}%, Patience=${p.patience_percent}%, Irritability=${p.irritability_percent}%, Familiarity=${p.familiarity_percent}%.\n` +
     `Current Mood (temporary): Annoyance=${mood.annoyance}/100, Curiosity=${mood.curiosity}/100, Boredom=${mood.boredom}/100, Warmth=${mood.warmth}/100.\n` +
     `Interaction Context: TotalTurns=${stats.total_turns || 0}, AbsenceSeconds=${absenceSec}, IgnoreStreak=${stats.ignore_streak || 0}, Shakes=${stats.shake_count_total || 0}, Obstructions=${stats.obstruction_count_total || 0}.\n\n` +
     `Relevant Long-Term Memories:\n${memoryLines}\n\n` +
@@ -500,41 +506,72 @@ async function loadIdentityStore(env) {
   return { personality, memories, preferences };
 }
 
-async function saveIdentityUpdates(env, updates) {
-  const store = await loadIdentityStore(env);
-  let personality = store.personality;
-  let memories = [...store.memories];
-  const preferences = { ...store.preferences };
+async function loadPersonalityStrict(env) {
+  if (!env.TARS_STATE) return { ...DEFAULT_PERSONALITY };
+  const stored = await env.TARS_STATE.get("personality", "json");
+  if (stored && typeof stored === "object") {
+    return clampPersonalityObject(stored, DEFAULT_PERSONALITY);
+  }
+  return { ...DEFAULT_PERSONALITY };
+}
 
+async function saveIdentityUpdates(env, updates) {
+  let personality = await loadPersonalityStrict(env);
+  let memories = null;
+  let preferences = null;
+  const writes = [];
+
+  const updatePersonality = Boolean(
+    (updates?.personality && typeof updates.personality === "object") ||
+    (updates?.personality_deltas && typeof updates.personality_deltas === "object")
+  );
   if (updates?.personality && typeof updates.personality === "object") {
     personality = clampPersonalityObject(updates.personality, personality);
   }
   if (updates?.personality_deltas && typeof updates.personality_deltas === "object") {
     personality = applyPersonalityDeltas(personality, updates.personality_deltas);
   }
+  if (updatePersonality && env.TARS_STATE) {
+    writes.push(env.TARS_STATE.put("personality", JSON.stringify(personality)));
+  }
+
   if (typeof updates?.add_memory === "string" && updates.add_memory.trim()) {
     const clean = rejectEmDashes(updates.add_memory.trim()).slice(0, 240);
+    const existingMem = env.TARS_STATE ? await env.TARS_STATE.get("memories", "json") : [];
+    memories = (Array.isArray(existingMem) ? existingMem : []).slice(-(MAX_MEMORIES - 1));
     memories.push({ summary: clean, ts: Date.now() });
-    memories = memories.slice(-MAX_MEMORIES);
+    if (env.TARS_STATE) {
+      writes.push(env.TARS_STATE.put("memories", JSON.stringify(memories)));
+    }
   }
+
   if (updates?.set_preference && typeof updates.set_preference === "object") {
     const k = String(updates.set_preference.key || "").trim().slice(0, 48);
     const v = rejectEmDashes(String(updates.set_preference.value || "").trim()).slice(0, 160);
     if (k && v) {
+      const existingPrefs = env.TARS_STATE ? await env.TARS_STATE.get("preferences", "json") : {};
+      preferences = (existingPrefs && typeof existingPrefs === "object" && !Array.isArray(existingPrefs))
+        ? { ...existingPrefs }
+        : {};
       preferences[k] = v;
       const keys = Object.keys(preferences);
       if (keys.length > MAX_PREFERENCES) {
         delete preferences[keys[0]];
       }
+      if (env.TARS_STATE) {
+        writes.push(env.TARS_STATE.put("preferences", JSON.stringify(preferences)));
+      }
     }
   }
 
-  if (env.TARS_STATE) {
-    await Promise.all([
-      env.TARS_STATE.put("personality", JSON.stringify(personality)),
-      env.TARS_STATE.put("memories", JSON.stringify(memories)),
-      env.TARS_STATE.put("preferences", JSON.stringify(preferences)),
-    ]);
+  if (writes.length > 0) {
+    await Promise.all(writes);
+  }
+
+  if (memories === null || preferences === null) {
+    const fallbackStore = await loadIdentityStore(env);
+    if (memories === null) memories = fallbackStore.memories;
+    if (preferences === null) preferences = fallbackStore.preferences;
   }
   return { personality, memories, preferences };
 }
@@ -788,23 +825,29 @@ export class TarsSession extends DurableObject {
         }
 
         const postMs = Date.now();
-        stats.total_turns = (stats.total_turns || 0) + 1;
-        stats.last_interaction_at = postMs;
-        stats.ignore_streak = 0;
-        mood.boredom = 0;
-        mood.warmth = clampPercent(mood.warmth + 4, mood.warmth);
-        mood.updated_at = postMs;
+        const freshMood = decayMood(await this.ctx.storage.get("mood"), personality, postMs);
+        const freshStats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
+        freshStats.total_turns = (freshStats.total_turns || 0) + 1;
+        freshStats.last_interaction_at = postMs;
+        freshStats.ignore_streak = 0;
+        freshMood.boredom = 0;
+        freshMood.warmth = clampTraitFloat(freshMood.warmth + 4, freshMood.warmth);
+        freshMood.updated_at = postMs;
 
         let nextPersonality = personality;
-        if (stats.total_turns % 5 === 0) {
-          const saved = await saveIdentityUpdates(this.env, {
-            personality_deltas: { familiarity_percent: 1 },
-          });
-          nextPersonality = saved.personality;
+        if (freshStats.total_turns % 5 === 0) {
+          try {
+            const saved = await saveIdentityUpdates(this.env, {
+              personality_deltas: { familiarity_percent: 1 },
+            });
+            nextPersonality = saved.personality;
+          } catch {
+            // Preserve action delivery even if KV familiarity update fails
+          }
         }
         await Promise.all([
-          this.ctx.storage.put("mood", mood),
-          this.ctx.storage.put("interaction_stats", stats),
+          this.ctx.storage.put("mood", freshMood),
+          this.ctx.storage.put("interaction_stats", freshStats),
         ]);
 
         ws.send(
@@ -814,7 +857,7 @@ export class TarsSession extends DurableObject {
             action: result.action,
             provider: result.provider,
             personality: nextPersonality,
-            mood,
+            mood: freshMood,
           })
         );
       } catch (err) {
