@@ -4549,6 +4549,9 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 - (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs {
     if (_powerState != MonolithPowerStateActive) return;
     if (hearing) {
+        if (!_isSpeaking && !_isRecording && !_isInterpolating) {
+            [self setExpression:@"curious" duration:0.15];
+        }
         if (_statusTitleLabel) _statusTitleLabel.text = @"TARS // HEARING YOU";
         if (_statusSubtitleLabel) _statusSubtitleLabel.text = @"Listening...";
         if (_statusDot) {
@@ -4563,6 +4566,10 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
             [self updateWakeWaveformLevel:dbfs];
         }
     } else {
+        if (!_isSpeaking && !_isRecording && !_isInterpolating &&
+            [_currentExpression isEqualToString:@"curious"]) {
+            [self setExpression:@"neutral" duration:0.20];
+        }
         if (!_isSpeaking && !_isRecording && _waveformContainer) {
             [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
                 self->_waveformContainer.alpha = 0.0f;

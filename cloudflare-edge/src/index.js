@@ -139,7 +139,9 @@ function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
   return /\b(?:tars|tarz|tares|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
-    /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized);
+    /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized) ||
+    /^haters[,!.?]*$/i.test(normalized) ||
+    /^(?:hey|hi|oh|yo),?\s+(?:dogs|stars|tors|taurs|chaps)[,!.?]*$/i.test(normalized);
 }
 
 function jsonResponse(payload, status = 200) {

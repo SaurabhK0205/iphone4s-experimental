@@ -181,6 +181,9 @@ test("matchesTarsWakePhrase accepts natural TARS address variants and rejects un
     "tar's humor setting",
     "tares check status",
     "tarz",
+    "HATERS",
+    "HATERS,",
+    "Hey, dogs.",
   ];
   for (const phrase of accepted) {
     assert.equal(edge.matchesTarsWakePhrase(phrase), true, `Expected wake match for: ${phrase}`);
@@ -193,6 +196,7 @@ test("matchesTarsWakePhrase accepts natural TARS address variants and rejects un
     "counting stars tonight",
     "tarsal bone",
     "hello there",
+    "haters gonna hate",
   ];
   for (const phrase of rejected) {
     assert.equal(edge.matchesTarsWakePhrase(phrase), false, `Expected no wake match for: ${phrase}`);
