@@ -3743,9 +3743,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)emitEdgeEvent:(NSString *)eventName requestQuip:(BOOL)requestQuip {
     if (!eventName || !_edgeClient || !_edgeClient.isConnected) return;
+    NSDateComponents *comps = [[NSCalendar currentCalendar] components:NSHourCalendarUnit fromDate:[NSDate date]];
     NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithObjectsAndKeys:
         @"event", @"type",
         eventName, @"event",
+        @(comps ? [comps hour] : 12), @"local_hour",
         nil];
     if (requestQuip) {
         NSTimeInterval now = CACurrentMediaTime();
