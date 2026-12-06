@@ -310,8 +310,10 @@ function concatWavBuffers(wavBuffers) {
   return out;
 }
 
+let groqOrpheusBlockedUntil = 0;
+
 async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
-  if (!env.GROQ_API_KEY) return null;
+  if (!env.GROQ_API_KEY || Date.now() < groqOrpheusBlockedUntil) return null;
   const chunks = splitSpeechChunks(text, 200);
   if (chunks.length === 0 || chunks.length > 3) return null;
   try {
@@ -333,7 +335,12 @@ async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
         }),
         signal: AbortSignal.timeout(8000),
       });
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if (resp.status === 400 || resp.status === 403) {
+          groqOrpheusBlockedUntil = Date.now() + 10 * 60 * 1000;
+        }
+        return null;
+      }
       const bytes = new Uint8Array(await resp.arrayBuffer());
       if (bytes.length === 0) return null;
       totalBytes += bytes.length;
@@ -460,27 +467,42 @@ async function transcribeWithGroq(audioBytes, apiKey) {
   return data.text.trim();
 }
 
-async function transcribeWithCloudflareAI(audioBytes, aiBinding) {
+async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
   if (!aiBinding) {
     throw new Error("Workers AI binding unavailable");
   }
-  try {
-    const turboRes = await aiBinding.run("@cf/openai/whisper-large-v3-turbo", {
-      audio: uint8ArrayToBase64(audioBytes),
-    });
-    if (turboRes && typeof turboRes.text === "string" && turboRes.text.trim()) {
-      return turboRes.text.trim();
-    }
-  } catch {
-    // Fall through to standard Cloudflare Whisper
-  }
-  const res = await aiBinding.run("@cf/openai/whisper", {
-    audio: Array.from(audioBytes),
-  });
+  const payload = model === "@cf/openai/whisper-large-v3-turbo"
+    ? { audio: uint8ArrayToBase64(audioBytes) }
+    : { audio: Array.from(audioBytes) };
+  const res = await aiBinding.run(model, payload);
   if (!res || typeof res.text !== "string") {
-    throw new Error("Malformed Cloudflare Whisper response");
+    throw new Error(`Malformed ${model} response`);
   }
   return res.text.trim();
+}
+
+async function transcribeAudioCascade(audioBytes, env) {
+  const stages = [];
+  if (env.GROQ_API_KEY) {
+    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY));
+  }
+  if (env.AI) {
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo"));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper"));
+  }
+  let lastErr = null;
+  for (const runStage of stages) {
+    try {
+      const text = await runStage();
+      if (typeof text === "string" && text.trim()) {
+        return text.trim();
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return "";
 }
 
 function buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64) {
@@ -686,34 +708,38 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
   let lastErr = null;
   for (const model of models) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const resp = await fetchWithBackoff(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": env.GEMINI_API_KEY,
-      },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: {
-          temperature: 0.6,
-          maxOutputTokens: 220,
-          responseMimeType: "application/json",
+    try {
+      const resp = await fetchWithBackoff(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": env.GEMINI_API_KEY,
         },
-      }),
-    });
-    if (!resp.ok) {
-      lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
-      continue;
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: 0.6,
+            maxOutputTokens: 220,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!resp.ok) {
+        lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
+        continue;
+      }
+      const data = await resp.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const content = parts.map((p) => p?.text || "").join("");
+      if (!content) {
+        lastErr = new Error(`Empty Gemini ${model} response`);
+        continue;
+      }
+      return { action: normalizeTarsAction(content), provider: `gemini:${model}` };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
     }
-    const data = await resp.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    const content = parts.map((p) => p?.text || "").join("");
-    if (!content) {
-      lastErr = new Error(`Empty Gemini ${model} response`);
-      continue;
-    }
-    return { action: normalizeTarsAction(content), provider: `gemini:${model}` };
   }
   throw lastErr || new Error("All Gemini models failed");
 }
@@ -1112,17 +1138,7 @@ export class TarsSession extends DurableObject {
 
         if (!transcript && audioB64) {
           const audioBytes = base64ToUint8Array(audioB64);
-  if (this.env.AI) {
-            try {
-              transcript = await transcribeWithCloudflareAI(audioBytes, this.env.AI);
-            } catch {
-              if (this.env.GROQ_API_KEY) {
-                transcript = await transcribeWithGroq(audioBytes, this.env.GROQ_API_KEY);
-              }
-            }
-          } else if (this.env.GROQ_API_KEY) {
-            transcript = await transcribeWithGroq(audioBytes, this.env.GROQ_API_KEY);
-          }
+          transcript = await transcribeAudioCascade(audioBytes, this.env);
         }
 
         if (!transcript) {

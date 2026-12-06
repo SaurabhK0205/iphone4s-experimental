@@ -1212,6 +1212,7 @@ static volatile int32_t s_activeProximityGen = 0;
     NSString *_edgeLastSpeech;
     NSString *_edgeLastProvider;
     NSUInteger _edgeSessionGen;
+    NSUInteger _edgeTtsSeq;
 
     // Persistent Identity Offline Cache
     NSDictionary *_cachedPersonality;
@@ -1452,6 +1453,9 @@ static volatile int32_t s_activeProximityGen = 0;
     _statusSubtitleLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:10.5];
     _statusSubtitleLabel.text = @"Awaiting multimodal input";
     [_thoughtCard addSubview:_statusSubtitleLabel];
+
+    UITapGestureRecognizer *hudVoiceTap = [[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleHudVoiceTap:)] autorelease];
+    [_thoughtCard addGestureRecognizer:hudVoiceTap];
 
     // ========================================================
     // 6. GESTURE RECOGNIZERS (Emil Kowalski Interactive Touch)
@@ -3620,10 +3624,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             if (power > -36.0f) {
                 _vadSpeechDetected = YES;
                 _vadLastSpeechTime = now;
-            } else if (_vadSpeechDetected && (now - _vadLastSpeechTime) >= 1.8 && (now - _vadStartTime) >= 1.0) {
+            } else if (_vadSpeechDetected && (now - _vadLastSpeechTime) >= 1.1 && (now - _vadStartTime) >= 0.8) {
                 _vadAutoStopEnabled = NO;
                 [_audioRecorder stop];
-            } else if (!_vadSpeechDetected && (now - _vadStartTime) >= 5.0) {
+            } else if (!_vadSpeechDetected && (now - _vadStartTime) >= 4.0) {
                 _vadAutoStopEnabled = NO;
                 [_audioRecorder stop];
             }
@@ -4157,10 +4161,29 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     return YES;
 }
 
+- (void)handleHudVoiceTap:(UITapGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"tink"];
+    if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
+        _vadAutoStopEnabled = NO;
+        [_audioRecorder stop];
+        return;
+    }
+    if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
+        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+    }
+}
+
 - (void)handleTripleTap:(UITapGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateEnded) return;
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     [self playSoundNamed:@"tink"];
+    if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
+        _vadAutoStopEnabled = NO;
+        [_audioRecorder stop];
+        return;
+    }
     if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
         [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
     }
@@ -4261,20 +4284,27 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         NSString *ttsB64 = [json objectForKey:@"tts_audio_b64"];
         if ([ttsB64 isKindOfClass:[NSString class]] && [ttsB64 length] > 0) {
             NSUInteger targetGen = _edgeSessionGen;
+            NSUInteger targetSeq = ++_edgeTtsSeq;
             PAEdgeWebSocketClient *targetClient = _edgeClient;
             NSString *ttsCopy = [[ttsB64 copy] autorelease];
             NSString *ttsFormat = [json objectForKey:@"tts_format"];
-            NSString *ttsPath = ([ttsFormat isKindOfClass:[NSString class]] && [[ttsFormat lowercaseString] isEqualToString:@"wav"])
-                ? @"/tmp/tars_edge_tts.wav"
-                : @"/tmp/tars_edge_tts.mp3";
+            NSString *ext = ([ttsFormat isKindOfClass:[NSString class]] && [[ttsFormat lowercaseString] isEqualToString:@"wav"])
+                ? @"wav"
+                : @"mp3";
+            NSString *ttsPath = [NSString stringWithFormat:@"/tmp/tars_edge_tts_%lu_%lu.%@",
+                (unsigned long)targetGen, (unsigned long)targetSeq, ext];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 NSData *audioData = [targetClient base64DecodeString:ttsCopy];
                 BOOL wrote = (audioData && [audioData length] > 0 && [audioData writeToFile:ttsPath atomically:YES]);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
+                    if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || targetSeq != self->_edgeTtsSeq) {
+                        [[NSFileManager defaultManager] removeItemAtPath:ttsPath error:nil];
+                        return;
+                    }
                     if (wrote && [self playAudioFilePath:ttsPath]) {
                         return;
                     }
+                    [[NSFileManager defaultManager] removeItemAtPath:ttsPath error:nil];
                     [self setSpeaking:YES];
                     [self playSoundNamed:@"chirp"];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
