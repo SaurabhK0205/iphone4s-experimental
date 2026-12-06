@@ -238,6 +238,46 @@ function normalizeTarsAction(rawText) {
   return { speech, expression, look_at: lookAt, torch, haptic };
 }
 
+function uint8ArrayToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, chunk);
+  }
+  return btoa(binary);
+}
+
+async function synthesizeSpeechB64(env, text) {
+  if (!env.AI || typeof text !== "string" || !text.trim() || text.length > 400) {
+    return null;
+  }
+  try {
+    const res = await env.AI.run("@cf/deepgram/aura-1", {
+      text: text.trim(),
+      speaker: "orion",
+    });
+    if (!res) return null;
+    let bytes = null;
+    if (res instanceof Uint8Array) {
+      bytes = res;
+    } else if (res instanceof ArrayBuffer) {
+      bytes = new Uint8Array(res);
+    } else if (typeof res.getReader === "function") {
+      const buf = await new Response(res).arrayBuffer();
+      bytes = new Uint8Array(buf);
+    } else if (res.audio && typeof res.audio === "string") {
+      return res.audio;
+    }
+    if (!bytes || bytes.length === 0 || bytes.length > 384 * 1024) {
+      return null;
+    }
+    return uint8ArrayToBase64(bytes);
+  } catch {
+    return null;
+  }
+}
+
 function base64ToUint8Array(b64) {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
@@ -751,6 +791,60 @@ export class TarsSession extends DurableObject {
         this.ctx.storage.put("interaction_stats", stats),
       ]);
 
+      if (msg.request_quip === true) {
+        const quipPrompts = {
+          shake: `[Physical event: the user just shook you repeatedly (${stats.shake_count_total} total shakes, local annoyance ${Math.round(mood.annoyance)}/100). React with 1 crisp, annoyed or deadpan sentence.]`,
+          obstruction: `[Physical event: the user covered your front camera again (${stats.obstruction_count_total} total obstructions) so you flipped to the rear camera. React in 1 short sarcastic sentence.]`,
+          ignored_prompt: `[Physical event: you glanced at the user after ${stats.ignore_streak} ignored nudges. Make 1 dry observation about them staring at their screen, or stay brief.]`,
+          absence_return: `[Physical event: the user returned after a long absence. Acknowledge it in 1 dry, non-generic sentence.]`,
+        };
+        const quipPrompt = quipPrompts[eventName];
+        if (quipPrompt) {
+          const systemPrompt = buildSystemPrompt(updatedPersonality, {
+            mood,
+            interaction_stats: stats,
+            absence_seconds: 0,
+            memories: selectRelevantMemories(
+              (await loadIdentityStore(this.env)).memories,
+              eventName,
+              3
+            ),
+            preferences: (await loadIdentityStore(this.env)).preferences,
+          });
+          const tiers = [
+            () => thinkGroq(this.env, systemPrompt, [], quipPrompt, "", ""),
+            () => thinkCloudflareAI(this.env, systemPrompt, [], quipPrompt, "", ""),
+          ];
+          let quipResult = null;
+          for (const runTier of tiers) {
+            try {
+              quipResult = await runTier();
+              if (quipResult) break;
+            } catch {
+              // Fallback silently to deterministic event ack
+            }
+          }
+          if (quipResult) {
+            const ttsB64 = msg.include_tts !== false
+              ? await synthesizeSpeechB64(this.env, quipResult.action.speech)
+              : null;
+            ws.send(
+              JSON.stringify({
+                type: "action",
+                transcript: `[event:${eventName}]`,
+                action: quipResult.action,
+                provider: quipResult.provider,
+                personality: updatedPersonality,
+                mood,
+                tts_audio_b64: ttsB64 || "",
+                tts_format: ttsB64 ? "mp3" : "",
+              })
+            );
+            return;
+          }
+        }
+      }
+
       ws.send(
         JSON.stringify({
           type: "identity_state",
@@ -898,6 +992,10 @@ export class TarsSession extends DurableObject {
           this.ctx.storage.put("interaction_stats", freshStats),
         ]);
 
+        const ttsB64 = msg.include_tts !== false
+          ? await synthesizeSpeechB64(this.env, result.action.speech)
+          : null;
+
         ws.send(
           JSON.stringify({
             type: "action",
@@ -906,6 +1004,8 @@ export class TarsSession extends DurableObject {
             provider: result.provider,
             personality: nextPersonality,
             mood: freshMood,
+            tts_audio_b64: ttsB64 || "",
+            tts_format: ttsB64 ? "mp3" : "",
           })
         );
       } catch (err) {

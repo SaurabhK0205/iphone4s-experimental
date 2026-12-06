@@ -42,6 +42,40 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
     return result ? result : @"";
 }
 
+static NSData *PABase64DecodeString(NSString *b64String) {
+    if (!b64String || [b64String length] == 0) return nil;
+    NSData *ascii = [b64String dataUsingEncoding:NSASCIIStringEncoding allowLossyConversion:NO];
+    if (!ascii || [ascii length] == 0) return nil;
+
+    const uint8_t *src = (const uint8_t *)[ascii bytes];
+    NSUInteger srcLen = [ascii length];
+    NSMutableData *out = [NSMutableData dataWithCapacity:(srcLen / 4) * 3];
+
+    uint32_t buf = 0;
+    int bits = 0;
+    for (NSUInteger i = 0; i < srcLen; i++) {
+        uint8_t c = src[i];
+        int val = -1;
+        if (c >= 'A' && c <= 'Z') val = c - 'A';
+        else if (c >= 'a' && c <= 'z') val = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') val = c - '0' + 52;
+        else if (c == '+') val = 62;
+        else if (c == '/') val = 63;
+        else if (c == '=') break;
+        else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        else return nil;
+
+        buf = (buf << 6) | (uint32_t)val;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            uint8_t byte = (uint8_t)((buf >> bits) & 0xFF);
+            [out appendBytes:&byte length:1];
+        }
+    }
+    return [out length] > 0 ? [[out copy] autorelease] : nil;
+}
+
 @interface PAEdgeWebSocketClient () {
     NSInputStream *_inputStream;
     NSOutputStream *_outputStream;
@@ -137,6 +171,10 @@ static NSString *PABase64EncodeBytes(const uint8_t *bytes, NSUInteger length) {
 - (NSString *)base64EncodeData:(NSData *)data {
     if (!data || [data length] == 0) return @"";
     return PABase64EncodeBytes((const uint8_t *)[data bytes], [data length]);
+}
+
+- (NSData *)base64DecodeString:(NSString *)b64String {
+    return PABase64DecodeString(b64String);
 }
 
 - (NSDictionary *)parseConfigFromURLString:(NSString *)urlString token:(NSString *)token {
