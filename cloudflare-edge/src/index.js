@@ -1422,18 +1422,25 @@ export class TarsSession extends DurableObject {
               return null;
             }
           });
-          if (saved?.personality) nextPersonality = saved.personality;
-          else if (result.action.set_personality) {
+          if (saved && typeof saved === "object" && saved.personality && typeof saved.personality === "object") {
+            nextPersonality = saved.personality;
+          } else if (result.action.set_personality) {
             personalitySaveError = true;
             result.action.speech = `${result.action.speech} (Note: failed to save personality setting.)`;
           }
-          if (saved?.preferences) nextPreferences = saved.preferences;
+          if (saved && typeof saved.preferences === "object" && saved.preferences !== null) {
+            nextPreferences = saved.preferences;
+          }
           if (Array.isArray(saved?.memories)) nextMemoriesCount = saved.memories.length;
         }
-        await Promise.all([
-          this.ctx.storage.put("mood", freshMood),
-          this.ctx.storage.put("interaction_stats", freshStats),
-        ]);
+        try {
+          await Promise.all([
+            this.ctx.storage.put("mood", freshMood),
+            this.ctx.storage.put("interaction_stats", freshStats),
+          ]);
+        } catch {
+          // Non-fatal DO storage commit error; action still delivers response
+        }
 
         const skipInitialCaptureTts = Boolean(result.action.capture_camera && result.action.inspect_after_capture);
         const tts = (msg.include_tts !== false && !skipInitialCaptureTts)

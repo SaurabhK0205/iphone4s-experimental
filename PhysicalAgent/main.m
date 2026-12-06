@@ -4845,12 +4845,12 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 - (void)dispatchCapturedImagesForInspection:(NSDictionary *)camPaths
                          originalTranscript:(NSString *)origTranscript
                                  sessionGen:(NSUInteger)targetGen
-                                 edgeClient:(PAEdgeWebSocketClient *)targetClient {
-    if (!camPaths || [camPaths count] == 0) {
-        [targetClient release];
+                                 edgeClient:(PAEdgeWebSocketClient *)client {
+    if (!camPaths || [camPaths count] == 0 || !client) {
         return;
     }
     DeskCompanionViewController *blockSelf = [self retain];
+    PAEdgeWebSocketClient *retainedClient = [client retain];
     NSDictionary *pathsCopy = [camPaths copy];
     NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
 
@@ -4864,7 +4864,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         NSString *frontPath = [pathsCopy objectForKey:@"front"];
         if ([frontPath isKindOfClass:[NSString class]]) {
             NSData *d = [NSData dataWithContentsOfFile:frontPath];
-            NSString *b64 = (d && [d length] > 0) ? [targetClient base64EncodeData:d] : nil;
+            NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
             if (b64 && [b64 length] > 0) {
                 [payload setObject:b64 forKey:@"front_image_b64"];
                 attached++;
@@ -4873,7 +4873,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         NSString *backPath = [pathsCopy objectForKey:@"back"];
         if ([backPath isKindOfClass:[NSString class]]) {
             NSData *d = [NSData dataWithContentsOfFile:backPath];
-            NSString *b64 = (d && [d length] > 0) ? [targetClient base64EncodeData:d] : nil;
+            NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
             if (b64 && [b64 length] > 0) {
                 [payload setObject:b64 forKey:@"back_image_b64"];
                 attached++;
@@ -4886,7 +4886,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                 if (blockSelf->_statusSubtitleLabel) {
                     blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
                 }
-                [targetClient release];
+                [retainedClient release];
                 [transcriptCopy release];
                 [blockSelf release];
             });
@@ -4900,8 +4900,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL sent = NO;
-            if (targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
-                sent = [targetClient sendJSON:payload];
+            if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                sent = [retainedClient sendJSON:payload];
             }
             if (!sent) {
                 if (blockSelf->_statusSubtitleLabel) {
@@ -4909,7 +4909,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                 }
                 [blockSelf playSoundNamed:@"tink"];
             }
-            [targetClient release];
+            [retainedClient release];
             [transcriptCopy release];
             [blockSelf release];
         });
@@ -4958,7 +4958,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                     [blockSelf dispatchCapturedImagesForInspection:paths
                                                 originalTranscript:transcriptCopy
                                                         sessionGen:targetGen
-                                                        edgeClient:[targetClient retain]];
+                                                        edgeClient:targetClient];
                 }
                 [targetClient release];
                 [firstCopy release];
@@ -4973,7 +4973,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             [blockSelf dispatchCapturedImagesForInspection:paths
                                         originalTranscript:transcriptCopy
                                                 sessionGen:targetGen
-                                                edgeClient:[targetClient retain]];
+                                                edgeClient:targetClient];
         }
         [targetClient release];
         [firstCopy release];
