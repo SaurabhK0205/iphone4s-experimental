@@ -21,5 +21,6 @@
 - (BOOL)sendJSON:(NSDictionary *)jsonObject;
 - (NSDictionary *)statusSnapshot;
 - (NSString *)base64EncodeData:(NSData *)data;
+- (NSData *)base64DecodeString:(NSString *)b64String;
 
 @end
