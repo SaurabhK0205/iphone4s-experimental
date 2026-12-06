@@ -1241,7 +1241,38 @@ static volatile int32_t s_activeProximityGen = 0;
     BOOL _vadSpeechDetected;
     NSTimeInterval _vadStartTime;
     NSTimeInterval _vadLastSpeechTime;
+
+    // Step 8: Hands-Free Acoustic Wake Listener (AudioQueue 16kHz Mono)
+    BOOL _wakeListenEnabled;
+    BOOL _wakeListeningActive;
+    BOOL _wakeSpeechActive;
+    BOOL _wakeUtteranceInFlight;
+    AudioQueueRef _wakeQueue;
+    AudioQueueBufferRef _wakeQueueBuffers[3];
+    int16_t *_wakeRingBuffer;
+    NSUInteger _wakeRingWritePos;
+    NSUInteger _wakeRingFilled;
+    NSUInteger _wakeTriggerRingPos;
+    NSUInteger _wakeSpeechSampleCount;
+    NSTimeInterval _wakeLastVoiceTime;
+    NSTimer *_wakeRestartTimer;
+    NSTimer *_wakeResponseTimer;
+    NSUInteger _wakeGen;
+    float _wakeNoiseFloorDB;
+    BOOL _edgeWakeCheckSupported;
 }
+
+- (BOOL)startWakeListener;
+- (void)stopWakeListener;
+- (void)scheduleWakeListenerRestart:(NSTimeInterval)delay;
+- (void)handleCapturedWakeWAVData:(NSData *)wavData generation:(NSUInteger)gen;
+- (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count;
+- (void)setWakeListenEnabled:(BOOL)enabled;
+- (BOOL)wakeListenEnabled;
+- (BOOL)wakeListeningActive;
+- (void)clearWakeInFlight;
+- (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs;
+- (void)updateWakeWaveformLevel:(float)dbfs;
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision;
@@ -1581,6 +1612,15 @@ static volatile int32_t s_activeProximityGen = 0;
     _lastObstructionTime = 0.0;
     _lastFrontLuminance = -1.0f;
     _lastRearLuminance = -1.0f;
+    _wakeListenEnabled = YES;
+    _wakeListeningActive = NO;
+    _wakeSpeechActive = NO;
+    _wakeUtteranceInFlight = NO;
+    _wakeQueue = NULL;
+    _wakeRingBuffer = NULL;
+    _wakeGen = 0;
+    _wakeNoiseFloorDB = -52.0f;
+    _edgeWakeCheckSupported = NO;
     if (_activeCamera) {
         [_activeCamera release];
         _activeCamera = nil;
@@ -1751,6 +1791,7 @@ static volatile int32_t s_activeProximityGen = 0;
     if (!_standbyWatchdogTimer) {
         _standbyWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(checkStandbyWatchdog:) userInfo:nil repeats:YES];
     }
+    [self scheduleWakeListenerRestart:0.8];
     if (_motionManager && [_motionManager isAccelerometerAvailable] && ![_motionManager isAccelerometerActive]) {
         if (!_motionQueue) {
             _motionQueue = [[NSOperationQueue alloc] init];
@@ -2805,14 +2846,22 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         }
     }
 
+    [self stopWakeListener];
+
     AVAudioSession *audioSession = [AVAudioSession sharedInstance];
     NSError *categoryErr = nil;
     if (![audioSession setCategory:AVAudioSessionCategoryPlayAndRecord error:&categoryErr]) {
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, categoryErr ? categoryErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-1 userInfo:nil]);
         return;
     }
+    UInt32 defaultToSpeaker = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
+    UInt32 mixWithOthers = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(mixWithOthers), &mixWithOthers);
     NSError *activeErr = nil;
     if (![audioSession setActive:YES error:&activeErr]) {
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, activeErr ? activeErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-2 userInfo:nil]);
         return;
     }
@@ -2838,6 +2887,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             _audioRecorder = nil;
         }
         [audioSession setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, recorderErr ? recorderErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-3 userInfo:nil]);
         return;
     }
@@ -2863,6 +2913,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             }
         }
         [audioSession setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, [NSError errorWithDomain:@"DeskCompanionAudio" code:-4 userInfo:nil]);
         return;
     }
@@ -2951,6 +3002,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         }
         Block_release(comp);
     }
+    [self scheduleWakeListenerRestart:0.8];
 }
 
 - (void)abortRecordingWithError:(NSError *)error {
@@ -2989,6 +3041,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         comp(nil, 0, error ? error : [NSError errorWithDomain:@"DeskCompanionAudio" code:-6 userInfo:nil]);
         Block_release(comp);
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self scheduleWakeListenerRestart:0.8];
+    });
 }
 
 - (void)audioRecorderEncodeErrorDidOccur:(AVAudioRecorder *)recorder error:(NSError *)error {
@@ -2996,9 +3051,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 }
 
 - (void)handleAudioInterruption:(NSNotification *)notification {
+    NSNumber *interruptionType = [notification.userInfo objectForKey:AVAudioSessionInterruptionTypeKey];
+    NSUInteger typeVal = [interruptionType unsignedIntegerValue];
     @synchronized(self) {
-        NSNumber *interruptionType = [notification.userInfo objectForKey:AVAudioSessionInterruptionTypeKey];
-        if ([interruptionType unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan) {
+        if (typeVal == AVAudioSessionInterruptionTypeBegan) {
+            [self stopWakeListener];
             if (_isRecording) {
                 if (_audioRecorder && [_audioRecorder isRecording]) {
                     [_audioRecorder stop];
@@ -3006,6 +3063,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
                 NSError *intErr = [NSError errorWithDomain:@"DeskCompanionAudio" code:-7 userInfo:@{NSLocalizedDescriptionKey: @"Audio recording was interrupted"}];
                 [self abortRecordingWithError:intErr];
             }
+        } else if (typeVal == AVAudioSessionInterruptionTypeEnded) {
+            [self scheduleWakeListenerRestart:0.8];
         }
     }
 }
@@ -3405,6 +3464,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self setExpression:@"neutral" duration:0.22];
         [self lookAtX:0.0f y:0.0f duration:0.20];
         [self setStatusTitle:@"TARS // ONLINE" subtitle:[NSString stringWithFormat:@"Wake: %@", reasonStr]];
+        [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateAmbientIdle) {
         _currentBacklightFactor = ClampF(0.15f / MAX(0.30f, _activeBrightness), 0.12f, 0.35f);
         ApplyDisplayBacklightFactor(_currentBacklightFactor, 0.35f);
@@ -3434,7 +3494,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self setExpression:@"sleepy" duration:0.45];
         [self lookAtX:0.0f y:0.0f duration:0.35];
         [self setStatusTitle:@"STANDBY // AMBIENT IDLE" subtitle:@"Awaiting desk activity"];
+        [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateObsidianStandby) {
+        [self stopWakeListener];
         if (_blinkTimer) {
             [_blinkTimer invalidate];
             _blinkTimer = nil;
@@ -3585,11 +3647,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _micMeterTimer = nil;
     }
 
+    [self stopWakeListener];
+
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setActive:NO error:nil];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
-    UInt32 audioRouteOverride = kAudioSessionOverrideAudioRoute_Speaker;
-    AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(audioRouteOverride), &audioRouteOverride);
     [session setActive:YES error:nil];
 
     NSError *audioErr = nil;
@@ -3600,6 +3662,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [_audioPlayer release];
             _audioPlayer = nil;
         }
+        [self scheduleWakeListenerRestart:0.8];
         return NO;
     }
 
@@ -3617,6 +3680,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
                                                         selector:@selector(updateAudioMeters:)
                                                         userInfo:nil
                                                          repeats:YES];
+    } else {
+        _audioPlayer.delegate = nil;
+        [_audioPlayer release];
+        _audioPlayer = nil;
+        [self scheduleWakeListenerRestart:0.8];
     }
     return started;
 }
@@ -3640,6 +3708,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self scheduleWakeListenerRestart:0.8];
 }
 
 - (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
@@ -3658,6 +3727,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self scheduleWakeListenerRestart:0.8];
 }
 
 // Real-Time Audio Level Metering (Microphone Recording and Speaker Playback)
@@ -3671,13 +3741,13 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         power = [_audioRecorder averagePowerForChannel:0];
         if (_vadAutoStopEnabled) {
             NSTimeInterval now = CACurrentMediaTime();
-            if (power > -36.0f) {
+            if (power > -38.0f) {
                 _vadSpeechDetected = YES;
                 _vadLastSpeechTime = now;
-            } else if (_vadSpeechDetected && (now - _vadLastSpeechTime) >= 1.1 && (now - _vadStartTime) >= 0.8) {
+            } else if (_vadSpeechDetected && (now - _vadLastSpeechTime) >= 1.5 && (now - _vadStartTime) >= 0.8) {
                 _vadAutoStopEnabled = NO;
                 [_audioRecorder stop];
-            } else if (!_vadSpeechDetected && (now - _vadStartTime) >= 4.0) {
+            } else if (!_vadSpeechDetected && (now - _vadStartTime) >= 6.0) {
                 _vadAutoStopEnabled = NO;
                 [_audioRecorder stop];
             }
@@ -4146,7 +4216,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (!_edgeClient || !_edgeClient.isConnected) return NO;
 
     BOOL useVAD = (duration <= 0.0);
-    NSTimeInterval clamped = useVAD ? 20.0 : ((duration >= 1.0 && duration <= 20.0) ? duration : 5.0);
+    NSTimeInterval clamped = useVAD ? 30.0 : ((duration >= 1.0 && duration <= 30.0) ? duration : 5.0);
     NSUInteger targetGen = _edgeSessionGen;
     PAEdgeWebSocketClient *targetClient = _edgeClient;
     NSString *cam = ([_activeCamera isEqualToString:@"back"]) ? @"back" : @"front";
@@ -4271,6 +4341,15 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (gesture.state != UIGestureRecognizerStateEnded) return;
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     [self playSoundNamed:@"tink"];
+    if (_thoughtCard) {
+        [UIView animateWithDuration:0.08 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            self->_thoughtCard.transform = CGAffineTransformMakeScale(0.96f, 0.96f);
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.10 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                self->_thoughtCard.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }];
+    }
     if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
         _vadAutoStopEnabled = NO;
         [_audioRecorder stop];
@@ -4295,8 +4374,442 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 }
 
+#define kWakeSampleRate 16000
+#define kWakeBufSamples 1600
+#define kWakeNumQueueBufs 3
+#define kWakeRingSamples 256000
+#define kWakePreRollSamples 6400
+#define kWakeMaxUtteranceSamples 240000
+#define kWakeLongUtteranceSamples 40000
+#define kWakeSilenceTimeoutShortSec 1.1
+#define kWakeSilenceTimeoutLongSec 1.6
+#define kWakeResponseTimeoutSec 20.0
+
+// Delivered strictly on CFRunLoopGetMain() via AudioQueueNewInput(..., CFRunLoopGetMain(), ...).
+static void WakeAudioInputCallback(void *inUserData,
+                                   AudioQueueRef inAQ,
+                                   AudioQueueBufferRef inBuffer,
+                                   const AudioTimeStamp *inStartTime,
+                                   UInt32 inNumPackets,
+                                   const AudioStreamPacketDescription *inPacketDesc) {
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        DeskCompanionViewController *vc = (DeskCompanionViewController *)inUserData;
+        if (!vc || vc != g_viewController || !inBuffer || inBuffer->mAudioDataByteSize == 0) {
+            if (vc && vc == g_viewController && [vc wakeListeningActive] && inAQ && inBuffer) {
+                AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+            }
+            return;
+        }
+        NSUInteger sampleCount = (NSUInteger)(inBuffer->mAudioDataByteSize / sizeof(int16_t));
+        if (sampleCount > 0) {
+            [vc onWakeAudioSamples:(const int16_t *)inBuffer->mAudioData count:sampleCount];
+        }
+        if ([vc wakeListeningActive]) {
+            AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+        }
+    }
+}
+
+static NSData *NewWAVFromRing(const int16_t *ring,
+                                NSUInteger ringCapacity,
+                                NSUInteger startPos,
+                                NSUInteger sampleCount) {
+    if (!ring || ringCapacity == 0 || sampleCount == 0) return nil;
+    uint32_t dataBytes = (uint32_t)(sampleCount * sizeof(int16_t));
+    uint32_t riffChunkSize = 36 + dataBytes;
+    uint32_t sampleRate = kWakeSampleRate;
+    uint32_t byteRate = kWakeSampleRate * 2;
+    uint16_t audioFormat = 1;
+    uint16_t numChannels = 1;
+    uint16_t blockAlign = 2;
+    uint16_t bitsPerSample = 16;
+    uint32_t subchunk1Size = 16;
+
+    NSMutableData *wav = [[NSMutableData alloc] initWithCapacity:(44 + dataBytes)];
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&riffChunkSize length:4];
+    [wav appendBytes:"WAVE" length:4];
+    [wav appendBytes:"fmt " length:4];
+    [wav appendBytes:&subchunk1Size length:4];
+    [wav appendBytes:&audioFormat length:2];
+    [wav appendBytes:&numChannels length:2];
+    [wav appendBytes:&sampleRate length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&blockAlign length:2];
+    [wav appendBytes:&bitsPerSample length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataBytes length:4];
+
+    NSUInteger firstChunk = MIN(sampleCount, ringCapacity - startPos);
+    [wav appendBytes:&ring[startPos] length:(firstChunk * sizeof(int16_t))];
+    if (firstChunk < sampleCount) {
+        [wav appendBytes:&ring[0] length:((sampleCount - firstChunk) * sizeof(int16_t))];
+    }
+    return wav;
+}
+
+- (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
+    if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
+
+    double sumSq = 0.0;
+    for (NSUInteger i = 0; i < count; i++) {
+        double s = (double)samples[i] / 32768.0;
+        sumSq += s * s;
+        _wakeRingBuffer[_wakeRingWritePos] = samples[i];
+        _wakeRingWritePos = (_wakeRingWritePos + 1) % kWakeRingSamples;
+        if (_wakeRingFilled < kWakeRingSamples) {
+            _wakeRingFilled++;
+        }
+    }
+
+    float rms = (float)sqrt(sumSq / (double)count);
+    float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -96.0f;
+    NSTimeInterval now = CACurrentMediaTime();
+
+    float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
+    if (!_wakeSpeechActive && _wakeRingFilled <= (NSUInteger)(kWakeBufSamples * 3)) {
+        _wakeNoiseFloorDB = (_wakeRingFilled <= count)
+            ? clampedFloorSample
+            : ((_wakeNoiseFloorDB * 0.5f) + (clampedFloorSample * 0.5f));
+        return;
+    }
+
+    float onsetDB = fmaxf(-36.0f, _wakeNoiseFloorDB + 10.0f);
+    float holdDB = fmaxf(-42.0f, _wakeNoiseFloorDB + 6.0f);
+
+    if (!_wakeSpeechActive) {
+        if (dbfs >= onsetDB) {
+            _wakeSpeechActive = YES;
+            _wakeLastVoiceTime = now;
+            NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
+            _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
+            _wakeSpeechSampleCount = preRoll;
+            NSLog(@"[Wake] Speech onset detected (%.1f dBFS, floor %.1f dBFS)", dbfs, _wakeNoiseFloorDB);
+            [self setWakeListeningVisualState:YES levelDB:dbfs];
+        } else {
+            _wakeNoiseFloorDB = (_wakeNoiseFloorDB * 0.92f) + (clampedFloorSample * 0.08f);
+        }
+        return;
+    }
+
+    _wakeSpeechSampleCount += count;
+    if (dbfs >= holdDB) {
+        _wakeLastVoiceTime = now;
+    }
+
+    NSTimeInterval silenceHangover = (_wakeSpeechSampleCount >= kWakeLongUtteranceSamples)
+        ? kWakeSilenceTimeoutLongSec
+        : kWakeSilenceTimeoutShortSec;
+    BOOL silenceElapsed = ((now - _wakeLastVoiceTime) >= silenceHangover);
+    BOOL reachedMax = (_wakeSpeechSampleCount >= kWakeMaxUtteranceSamples);
+    if (silenceElapsed || reachedMax) {
+        NSUInteger captureSamples = MIN(_wakeSpeechSampleCount, _wakeRingFilled);
+        captureSamples = MIN(captureSamples, (NSUInteger)kWakeRingSamples);
+        NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
+        _wakeSpeechActive = NO;
+        _wakeSpeechSampleCount = 0;
+
+        if (wavData && [wavData length] > 44) {
+            _wakeUtteranceInFlight = YES;
+            NSUInteger capturedGen = _wakeGen;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self handleCapturedWakeWAVData:wavData generation:capturedGen];
+                [wavData release];
+            });
+        } else if (wavData) {
+            [wavData release];
+        }
+    } else {
+        [self updateWakeWaveformLevel:dbfs];
+    }
+}
+
+- (void)updateWakeWaveformLevel:(float)dbfs {
+    if (_isSpeaking || _isRecording || !_waveformContainer) return;
+    float norm = ClampF((dbfs + 50.0f) / 40.0f, 0.15f, 1.0f);
+    CGFloat barH = 20.0f;
+    CGFloat multipliers[5] = { 0.45f, 0.85f, 1.0f, 0.75f, 0.50f };
+    for (int i = 0; i < 5; i++) {
+        if (_waveBars[i]) {
+            CGFloat h = MAX(3.0f, barH * norm * multipliers[i]);
+            _waveBars[i].bounds = CGRectMake(0, 0, 3.0f, h);
+        }
+    }
+}
+
+- (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs {
+    if (_powerState != MonolithPowerStateActive) return;
+    if (hearing) {
+        if (!_isSpeaking && !_isRecording && !_isInterpolating) {
+            [self setExpression:@"curious" duration:0.15];
+        }
+        if (_statusTitleLabel) _statusTitleLabel.text = @"TARS // HEARING YOU";
+        if (_statusSubtitleLabel) _statusSubtitleLabel.text = @"Listening...";
+        if (_statusDot) {
+            UIColor *cyan = [UIColor colorWithRed:0.0f green:0.95f blue:1.0f alpha:1.0f];
+            _statusDot.backgroundColor = cyan;
+            _statusDot.layer.shadowColor = cyan.CGColor;
+        }
+        if (_waveformContainer) {
+            [UIView animateWithDuration:0.12 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                self->_waveformContainer.alpha = 1.0f;
+            } completion:nil];
+            [self updateWakeWaveformLevel:dbfs];
+        }
+    } else {
+        if (!_isSpeaking && !_isRecording && !_isInterpolating &&
+            [_currentExpression isEqualToString:@"curious"]) {
+            [self setExpression:@"neutral" duration:0.20];
+        }
+        if (!_isSpeaking && !_isRecording && _waveformContainer) {
+            [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                self->_waveformContainer.alpha = 0.0f;
+            } completion:nil];
+        }
+        if (!_isSpeaking && !_isRecording) {
+            BOOL connected = (_edgeClient && _edgeClient.isConnected);
+            if (_statusDot) {
+                UIColor *idleColor = connected
+                    ? [UIColor colorWithRed:0.15f green:0.90f blue:0.45f alpha:1.0f]
+                    : [UIColor colorWithRed:0.35f green:0.42f blue:0.50f alpha:1.0f];
+                _statusDot.backgroundColor = idleColor;
+                _statusDot.layer.shadowColor = idleColor.CGColor;
+            }
+            if (_statusTitleLabel) {
+                _statusTitleLabel.text = connected
+                    ? (_wakeListeningActive ? @"EDGE MONOLITH // ARMED" : @"EDGE MONOLITH // ONLINE")
+                    : @"PHYSICAL AGENT // ONLINE";
+            }
+            if (_statusSubtitleLabel) {
+                _statusSubtitleLabel.text = _wakeListeningActive
+                    ? @"Say 'Hey TARS' or tap to speak"
+                    : @"Desk companion active";
+            }
+        }
+    }
+}
+
+- (void)clearWakeInFlight {
+    if (_wakeResponseTimer) {
+        [_wakeResponseTimer invalidate];
+        _wakeResponseTimer = nil;
+    }
+    _wakeUtteranceInFlight = NO;
+}
+
+- (void)onWakeResponseTimeout:(NSTimer *)timer {
+    _wakeResponseTimer = nil;
+    NSLog(@"[Wake] Response timeout; resetting listener");
+    [self clearWakeInFlight];
+    [self setWakeListeningVisualState:NO levelDB:-60.0f];
+    [self scheduleWakeListenerRestart:0.4];
+}
+
+- (void)handleCapturedWakeWAVData:(NSData *)wavData generation:(NSUInteger)gen {
+    if (gen != _wakeGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording || !_edgeWakeCheckSupported) {
+        [self clearWakeInFlight];
+        return;
+    }
+
+    [self stopWakeListener];
+
+    _wakeUtteranceInFlight = YES;
+    NSUInteger sendWakeGen = _wakeGen;
+
+    if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
+        _statusSubtitleLabel.text = @"Checking wake phrase...";
+    }
+
+    NSUInteger targetGen = _edgeSessionGen;
+    PAEdgeWebSocketClient *targetClient = [_edgeClient retain];
+    NSData *wavCopy = [wavData retain];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *b64 = [targetClient base64EncodeData:wavCopy];
+        [wavCopy release];
+        if (!b64 || [b64 length] == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [targetClient release];
+                [self clearWakeInFlight];
+                [self scheduleWakeListenerRestart:0.4];
+            });
+            return;
+        }
+        NSDictionary *payload = @{
+            @"type": @"turn",
+            @"audio_b64": b64,
+            @"wake_check": @(YES),
+            @"include_tts": @(YES)
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL valid = (targetGen == self->_edgeSessionGen &&
+                          targetClient == self->_edgeClient &&
+                          targetClient.isConnected &&
+                          self->_wakeListenEnabled &&
+                          self->_edgeWakeCheckSupported &&
+                          sendWakeGen == self->_wakeGen);
+            if (valid && [targetClient sendJSON:payload]) {
+                if (self->_wakeResponseTimer) {
+                    [self->_wakeResponseTimer invalidate];
+                    self->_wakeResponseTimer = nil;
+                }
+                self->_wakeResponseTimer = [NSTimer scheduledTimerWithTimeInterval:kWakeResponseTimeoutSec
+                                                                           target:self
+                                                                         selector:@selector(onWakeResponseTimeout:)
+                                                                         userInfo:nil
+                                                                          repeats:NO];
+            } else {
+                [self clearWakeInFlight];
+                [self scheduleWakeListenerRestart:0.5];
+            }
+            [targetClient release];
+        });
+    });
+}
+
+- (BOOL)startWakeListener {
+    if (!_wakeListenEnabled || _wakeListeningActive || _wakeUtteranceInFlight || _isRecording) return NO;
+    if (_audioPlayer && [_audioPlayer isPlaying]) return NO;
+    if (!_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported) return NO;
+    if (_powerState == MonolithPowerStateObsidianStandby) return NO;
+
+    if (_wakeRestartTimer) {
+        [_wakeRestartTimer invalidate];
+        _wakeRestartTimer = nil;
+    }
+
+    // _wakeRingBuffer stays allocated across restarts and is freed on main thread in dealloc.
+    if (!_wakeRingBuffer) {
+        _wakeRingBuffer = (int16_t *)calloc(kWakeRingSamples, sizeof(int16_t));
+        if (!_wakeRingBuffer) return NO;
+    }
+    _wakeRingWritePos = 0;
+    _wakeRingFilled = 0;
+    _wakeTriggerRingPos = 0;
+    _wakeSpeechSampleCount = 0;
+    _wakeSpeechActive = NO;
+    _wakeNoiseFloorDB = -52.0f;
+
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
+    UInt32 defaultToSpeaker = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
+    UInt32 mixWithOthers = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(mixWithOthers), &mixWithOthers);
+    [session setActive:YES error:nil];
+
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = (Float64)kWakeSampleRate;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    fmt.mFramesPerPacket = 1;
+    fmt.mChannelsPerFrame = 1;
+    fmt.mBitsPerChannel = 16;
+    fmt.mBytesPerPacket = 2;
+    fmt.mBytesPerFrame = 2;
+
+    OSStatus st = AudioQueueNewInput(&fmt, WakeAudioInputCallback, self, CFRunLoopGetMain(), kCFRunLoopCommonModes, 0, &_wakeQueue);
+    if (st != noErr || !_wakeQueue) {
+        NSLog(@"[Wake] AudioQueueNewInput failed: %d", (int)st);
+        _wakeQueue = NULL;
+        [self scheduleWakeListenerRestart:1.0];
+        return NO;
+    }
+
+    _wakeGen++;
+    _wakeListeningActive = YES;
+
+    UInt32 bufBytes = kWakeBufSamples * sizeof(int16_t);
+    for (int i = 0; i < kWakeNumQueueBufs; i++) {
+        st = AudioQueueAllocateBuffer(_wakeQueue, bufBytes, &_wakeQueueBuffers[i]);
+        if (st != noErr) {
+            [self stopWakeListener];
+            [self scheduleWakeListenerRestart:1.0];
+            return NO;
+        }
+        st = AudioQueueEnqueueBuffer(_wakeQueue, _wakeQueueBuffers[i], 0, NULL);
+        if (st != noErr) {
+            [self stopWakeListener];
+            [self scheduleWakeListenerRestart:1.0];
+            return NO;
+        }
+    }
+
+    st = AudioQueueStart(_wakeQueue, NULL);
+    if (st != noErr) {
+        NSLog(@"[Wake] AudioQueueStart failed: %d", (int)st);
+        [self stopWakeListener];
+        [self scheduleWakeListenerRestart:1.0];
+        return NO;
+    }
+    NSLog(@"[Wake] Hands-free listener active (16kHz mono AudioQueue)");
+    [self setWakeListeningVisualState:NO levelDB:-60.0f];
+    return YES;
+}
+
+- (void)stopWakeListener {
+    if (_wakeRestartTimer) {
+        [_wakeRestartTimer invalidate];
+        _wakeRestartTimer = nil;
+    }
+    _wakeListeningActive = NO;
+    _wakeSpeechActive = NO;
+    _wakeSpeechSampleCount = 0;
+    _wakeGen++;
+
+    if (_wakeQueue) {
+        AudioQueueStop(_wakeQueue, true);
+        AudioQueueDispose(_wakeQueue, true);
+        _wakeQueue = NULL;
+    }
+    for (int i = 0; i < kWakeNumQueueBufs; i++) {
+        _wakeQueueBuffers[i] = NULL;
+    }
+}
+
+- (void)scheduleWakeListenerRestart:(NSTimeInterval)delay {
+    if (_wakeRestartTimer) {
+        [_wakeRestartTimer invalidate];
+        _wakeRestartTimer = nil;
+    }
+    if (!_wakeListenEnabled || _wakeUtteranceInFlight || !_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported || _powerState == MonolithPowerStateObsidianStandby) {
+        return;
+    }
+    NSTimeInterval clamped = (delay < 0.1) ? 0.1 : delay;
+    _wakeRestartTimer = [NSTimer scheduledTimerWithTimeInterval:clamped
+                                                         target:self
+                                                       selector:@selector(onWakeRestartTimer:)
+                                                       userInfo:nil
+                                                        repeats:NO];
+}
+
+- (void)onWakeRestartTimer:(NSTimer *)timer {
+    _wakeRestartTimer = nil;
+    [self startWakeListener];
+}
+
+- (void)setWakeListenEnabled:(BOOL)enabled {
+    _wakeListenEnabled = enabled;
+    if (enabled) {
+        [self startWakeListener];
+    } else {
+        [self stopWakeListener];
+        [self setWakeListeningVisualState:NO levelDB:-60.0f];
+    }
+}
+
+- (BOOL)wakeListenEnabled {
+    return _wakeListenEnabled;
+}
+
+- (BOOL)wakeListeningActive {
+    return _wakeListeningActive;
+}
+
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
     if (client != _edgeClient) return;
+    _edgeWakeCheckSupported = NO;
     NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
     if (_statusTitleLabel) {
         _statusTitleLabel.text = @"EDGE MONOLITH // ONLINE";
@@ -4305,6 +4818,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
     if (client != _edgeClient) return;
+    _edgeWakeCheckSupported = NO;
+    [self clearWakeInFlight];
+    [self stopWakeListener];
     NSLog(@"[EdgeWS] Disconnected: %@", [error localizedDescription]);
     if (_statusTitleLabel) {
         _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
@@ -4319,22 +4835,40 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if ([msgType isEqualToString:@"welcome"] ||
         [msgType isEqualToString:@"identity_state"] ||
         [msgType isEqualToString:@"personality_updated"]) {
+        if ([msgType isEqualToString:@"welcome"]) {
+            _edgeWakeCheckSupported = [[json objectForKey:@"wake_check_supported"] boolValue];
+            if (_edgeWakeCheckSupported) {
+                [self scheduleWakeListenerRestart:0.5];
+            }
+        }
         [self updateCachedIdentityFromPayload:json];
         NSLog(@"[EdgeWS] Identity state synced (%@)", msgType);
         return;
     }
 
+    if ([msgType isEqualToString:@"wake_ignored"]) {
+        [self clearWakeInFlight];
+        NSLog(@"[Wake] Ignored non-wake speech");
+        [self setWakeListeningVisualState:NO levelDB:-60.0f];
+        [self scheduleWakeListenerRestart:0.25];
+        return;
+    }
+
     if ([msgType isEqualToString:@"error"]) {
+        [self clearWakeInFlight];
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
+        [self setWakeListeningVisualState:NO levelDB:-60.0f];
         if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
             _statusSubtitleLabel.text = [NSString stringWithFormat:@"Edge error: %@", errCode];
         }
         [self setExpression:@"neutral"];
+        [self scheduleWakeListenerRestart:0.8];
         return;
     }
 
     if ([msgType isEqualToString:@"action"]) {
+        [self clearWakeInFlight];
         [self updateCachedIdentityFromPayload:json];
         NSDictionary *action = [json objectForKey:@"action"];
         if (![action isKindOfClass:[NSDictionary class]]) return;
@@ -4415,6 +4949,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
                     [self playSoundNamed:@"chirp"];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [self setSpeaking:NO];
+                        [self scheduleWakeListenerRestart:0.5];
                     });
                 });
             });
@@ -4423,6 +4958,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [self playSoundNamed:@"chirp"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self setSpeaking:NO];
+                [self scheduleWakeListenerRestart:0.5];
             });
         }
     }
@@ -4518,6 +5054,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"right_eye_center": NSStringFromCGPoint(_rightEye ? _rightEye.center : CGPointZero),
         @"is_recording": @(_isRecording),
         @"is_playing_audio": @(_audioPlayer != nil && [_audioPlayer isPlaying]),
+        @"wake_listen_enabled": @(_wakeListenEnabled),
+        @"wake_listening_active": @(_wakeListeningActive),
         @"camera_available": @(YES),
         @"active_camera": (_activeCamera ? _activeCamera : @"front"),
         @"obstruction_detected": @(_obstructionActive),
@@ -4560,6 +5098,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _rearFlipRetryCount = 0;
     _proximityEpisodeGen++;
     [self stopProximityMonitor];
+    [self stopWakeListener];
     [super viewDidUnload];
 }
 
@@ -4571,6 +5110,15 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     _observersAdded = NO;
     [self stopProximityMonitor];
+    [self stopWakeListener];
+    if (_wakeResponseTimer) {
+        [_wakeResponseTimer invalidate];
+        _wakeResponseTimer = nil;
+    }
+    if (_wakeRingBuffer) {
+        free(_wakeRingBuffer);
+        _wakeRingBuffer = NULL;
+    }
 
     if (_micMeterTimer) {
         [_micMeterTimer invalidate];
@@ -5362,6 +5910,39 @@ static void *SocketServerThread(void *arg) {
                                 });
                             });
                         }
+                    } else if ([command isEqualToString:@"wake_listen"]) {
+                        BOOL hasConfiguredToken = (configuredToken && [configuredToken length] > 0);
+                        if (!hasConfiguredToken && !isLoopback) {
+                            NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for wake_listen"};
+                            NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                            SafeSendAndClose(ctx, errData);
+                            [ctx release];
+                            return;
+                        }
+                        id enObj = [cmdDict objectForKey:@"enabled"];
+                        handledAsynchronously = YES;
+                        [enObj retain];
+                        [ctx retain];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NSMutableDictionary *resp = [NSMutableDictionary dictionary];
+                            if (g_viewController) {
+                                if (enObj && [enObj respondsToSelector:@selector(boolValue)]) {
+                                    [g_viewController setWakeListenEnabled:[enObj boolValue]];
+                                }
+                                [resp setObject:@"ok" forKey:@"status"];
+                                [resp setObject:@([g_viewController wakeListenEnabled]) forKey:@"wake_listen_enabled"];
+                                [resp setObject:@([g_viewController wakeListeningActive]) forKey:@"wake_listening_active"];
+                            } else {
+                                [resp setObject:@"failed" forKey:@"status"];
+                                [resp setObject:@"controller_unavailable" forKey:@"error"];
+                            }
+                            if (enObj) [enObj release];
+                            NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                SafeSendAndClose(ctx, data);
+                                [ctx release];
+                            });
+                        });
                     } else if ([command isEqualToString:@"edge_voice_turn"]) {
                         id durObj = [cmdDict objectForKey:@"duration"];
                         NSTimeInterval dur = (durObj && [durObj respondsToSelector:@selector(doubleValue)]) ? [durObj doubleValue] : 3.0;

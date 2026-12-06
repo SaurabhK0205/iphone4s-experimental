@@ -135,6 +135,13 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
   return scored.slice(0, limit).map((item) => item.m);
 }
 
+function matchesTarsWakePhrase(transcript) {
+  const normalized = String(transcript || "").trim();
+  if (!normalized) return false;
+  return /\b(?:tars|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
+    /\b(?:hey|hi|oh|yo|stupid)\s+(?:tars|tarz|tares|tar)\b/i.test(normalized);
+}
+
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
     status,
@@ -459,11 +466,15 @@ async function fetchWithBackoff(url, options, maxAttempts = 2) {
   throw lastErr || new Error("Upstream fetch failed");
 }
 
-async function transcribeWithGroq(audioBytes, apiKey) {
+async function transcribeWithGroq(audioBytes, apiKey, options = {}) {
   const form = new FormData();
   const blob = new Blob([audioBytes], { type: "audio/wav" });
   form.append("file", blob, "audio.wav");
   form.append("model", "whisper-large-v3-turbo");
+  if (options.wakeCheck === true) {
+    form.append("language", "en");
+    form.append("prompt", "TARS.");
+  }
   form.append("response_format", "json");
 
   const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -484,12 +495,17 @@ async function transcribeWithGroq(audioBytes, apiKey) {
   return data.text.trim();
 }
 
-async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
+async function transcribeWithCloudflareModel(audioBytes, aiBinding, model, options = {}) {
   if (!aiBinding) {
     throw new Error("Workers AI binding unavailable");
   }
   const payload = model === "@cf/openai/whisper-large-v3-turbo"
-    ? { audio: uint8ArrayToBase64(audioBytes) }
+    ? {
+        audio: uint8ArrayToBase64(audioBytes),
+        ...(options.wakeCheck === true
+          ? { language: "en", initial_prompt: "TARS." }
+          : {}),
+      }
     : { audio: Array.from(audioBytes) };
   const res = await aiBinding.run(model, payload);
   if (!res || typeof res.text !== "string") {
@@ -498,14 +514,14 @@ async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
   return res.text.trim();
 }
 
-async function transcribeAudioCascade(audioBytes, env) {
+async function transcribeAudioCascade(audioBytes, env, options = {}) {
   const stages = [];
   if (env.GROQ_API_KEY) {
-    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY));
+    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY, options));
   }
   if (env.AI) {
-    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo"));
-    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper"));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo", options));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper", options));
   }
   let lastErr = null;
   for (const runStage of stages) {
@@ -1047,6 +1063,7 @@ export class TarsSession extends DurableObject {
           memories_count: memories.length,
           preferences_count: Object.keys(preferences).length,
           history_length: Array.isArray(history) ? history.length : 0,
+          wake_check_supported: true,
         })
       );
       return;
@@ -1228,32 +1245,47 @@ export class TarsSession extends DurableObject {
       return;
     }
 
-    if (msgType === "turn") {
+    const safeSend = (payload) => {
       try {
-        const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-        let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
-        const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
-        const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
-        const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // WebSocket closed before response could be delivered
+      }
+    };
 
-        if (audioB64.length > MAX_AUDIO_B64_CHARS) {
-          ws.send(JSON.stringify({ type: "error", error: "audio_too_large" }));
-          return;
-        }
-        if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
-          ws.send(JSON.stringify({ type: "error", error: "image_too_large" }));
-          return;
-        }
+    if (msgType === "turn") {
+      const runTurn = async () => {
+        try {
+          const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
+          let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
+          const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
+          const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
+          const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
+          const wakeCheck = msg.wake_check === true;
 
-        if (!transcript && audioB64) {
-          const audioBytes = base64ToUint8Array(audioB64);
-          transcript = await transcribeAudioCascade(audioBytes, this.env);
-        }
+          if (audioB64.length > MAX_AUDIO_B64_CHARS) {
+            safeSend({ type: "error", error: "audio_too_large" });
+            return;
+          }
+          if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
+            safeSend({ type: "error", error: "image_too_large" });
+            return;
+          }
 
-        if (!transcript) {
-          ws.send(JSON.stringify({ type: "error", error: "empty_transcript" }));
-          return;
-        }
+          if (!transcript && audioB64) {
+            const audioBytes = base64ToUint8Array(audioB64);
+            transcript = await transcribeAudioCascade(audioBytes, this.env, { wakeCheck });
+          }
+
+          if (wakeCheck && !matchesTarsWakePhrase(transcript)) {
+            safeSend({ type: "wake_ignored", transcript: transcript || "" });
+            return;
+          }
+
+          if (!transcript) {
+            safeSend({ type: "error", error: "empty_transcript" });
+            return;
+          }
 
         const nowMs = Date.now();
         const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
@@ -1367,29 +1399,36 @@ export class TarsSession extends DurableObject {
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
 
-        ws.send(
-          JSON.stringify({
-            type: "action",
-            transcript,
-            action: result.action,
-            provider: result.provider,
-            personality: nextPersonality,
-            mood: freshMood,
-            preferences: nextPreferences,
-            memories_count: nextMemoriesCount,
-            tts_audio_b64: tts?.audio_b64 || "",
-            tts_format: tts?.format || "",
-            tts_provider: tts?.provider || "",
-          })
-        );
+        safeSend({
+          type: "action",
+          transcript,
+          action: result.action,
+          provider: result.provider,
+          personality: nextPersonality,
+          mood: freshMood,
+          preferences: nextPreferences,
+          memories_count: nextMemoriesCount,
+          tts_audio_b64: tts?.audio_b64 || "",
+          tts_format: tts?.format || "",
+          tts_provider: tts?.provider || "",
+        });
       } catch (err) {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            error: "turn_failed",
-            message: err instanceof Error ? err.message : String(err),
-          })
-        );
+        safeSend({
+          type: "error",
+          error: "turn_failed",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      };
+      const prev = this._turnQueue || Promise.resolve();
+      const next = prev.then(() => runTurn(), () => runTurn());
+      this._turnQueue = next;
+      try {
+        await next;
+      } finally {
+        if (this._turnQueue === next) {
+          this._turnQueue = null;
+        }
       }
       return;
     }
@@ -1504,4 +1543,5 @@ export {
   synthesizeSpeechB64,
   kvKeyForSession,
   buildAbsenceQuipPrompt,
+  matchesTarsWakePhrase,
 };
