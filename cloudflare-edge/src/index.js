@@ -1383,10 +1383,7 @@ export class TarsSession extends DurableObject {
               { role: "assistant", content: result.action.speech },
             ];
           } else if (isVisionFollowup) {
-            nextHistory = [
-              ...history,
-              { role: "assistant", content: result.action.speech },
-            ].slice(-MAX_HISTORY_TURNS);
+            nextHistory = history;
           } else {
             nextHistory = [
               ...history,
