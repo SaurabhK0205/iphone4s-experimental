@@ -4389,9 +4389,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 #define kWakePreRollSamples 6400
 #define kWakeMaxUtteranceSamples 240000
 #define kWakeLongUtteranceSamples 40000
-#define kWakeMinVoicedSamples 4800
-#define kWakeSilenceTimeoutShortSec 0.85
-#define kWakeSilenceTimeoutLongSec 1.35
+#define kWakeMinVoicedSamples 2400
+#define kWakeSilenceTimeoutShortSec 1.0
+#define kWakeSilenceTimeoutLongSec 1.5
 #define kWakeResponseTimeoutSec 20.0
 
 // Delivered strictly on CFRunLoopGetMain() via AudioQueueNewInput(..., CFRunLoopGetMain(), ...).
@@ -5109,6 +5109,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"wake_ignored"]) {
         [self clearWakeInFlight];
+        id sttMsObj = [json objectForKey:@"stt_ms"];
+        if ([sttMsObj respondsToSelector:@selector(intValue)]) {
+            [_edgeLastLatency release];
+            _edgeLastLatency = [@{ @"stt_ms": @([sttMsObj intValue]), @"wake_ignored": @(YES) } retain];
+        }
         NSLog(@"[Wake] Ignored non-wake speech");
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
         [self scheduleWakeListenerRestart:0.25];

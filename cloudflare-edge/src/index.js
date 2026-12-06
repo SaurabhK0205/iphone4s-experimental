@@ -786,6 +786,9 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
       });
       if (!resp.ok) {
         lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
+        if (resp.status === 429) {
+          throw lastErr;
+        }
         continue;
       }
       const data = await resp.json();
@@ -1479,11 +1482,12 @@ export class TarsSession extends DurableObject {
           result.action.capture_camera &&
           result.action.inspect_after_capture
         );
+        const shouldTts = msg.include_tts !== false && !skipInitialCaptureTts;
         const ttsStartMs = Date.now();
-        const tts = (msg.include_tts !== false && !skipInitialCaptureTts)
+        const tts = shouldTts
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
-        const ttsMs = tts ? (Date.now() - ttsStartMs) : 0;
+        const ttsMs = shouldTts ? (Date.now() - ttsStartMs) : 0;
 
         safeSend({
           type: "action",
