@@ -180,7 +180,7 @@ function buildSystemPrompt(personality, context = {}) {
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, front and rear cameras, an LED torch, and haptics.\n` +
-    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "what is this", "capture a photo of this object"), ALWAYS set BOTH "capture_camera" (choose "back" unless they specified front/selfie or both) AND "inspect_after_capture": true, and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your traits, set "set_personality" using exact keys (humor_percent, honesty_percent, sarcasm_percent, curiosity_percent, mischief_percent, sociability_percent, patience_percent, irritability_percent) and 0..100 integer values.\n` +
+    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "what is this", "capture a photo of this object"), ALWAYS set BOTH "capture_camera" (choose "back" unless they specified front/selfie or both) AND "inspect_after_capture": true, and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your traits, set "set_personality" using exact keys (humor_percent, honesty_percent, sarcasm_percent, curiosity_percent, mischief_percent, sociability_percent, patience_percent, irritability_percent, familiarity_percent) and 0..100 integer values.\n` +
     `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
@@ -1375,12 +1375,25 @@ export class TarsSession extends DurableObject {
         }
 
         const currentEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-        if (currentEpoch === startEpoch && !isVisionFollowup) {
-          const nextHistory = [
-            ...history,
-            { role: "user", content: transcript },
-            { role: "assistant", content: result.action.speech },
-          ].slice(-MAX_HISTORY_TURNS);
+        if (currentEpoch === startEpoch) {
+          let nextHistory;
+          if (isVisionFollowup && history.length > 0 && history[history.length - 1].role === "assistant") {
+            nextHistory = [
+              ...history.slice(0, -1),
+              { role: "assistant", content: result.action.speech },
+            ];
+          } else if (isVisionFollowup) {
+            nextHistory = [
+              ...history,
+              { role: "assistant", content: result.action.speech },
+            ].slice(-MAX_HISTORY_TURNS);
+          } else {
+            nextHistory = [
+              ...history,
+              { role: "user", content: transcript },
+              { role: "assistant", content: result.action.speech },
+            ].slice(-MAX_HISTORY_TURNS);
+          }
           await this.ctx.storage.put("history", nextHistory);
         }
 
@@ -1400,51 +1413,69 @@ export class TarsSession extends DurableObject {
         let nextPreferences = preferences;
         let nextMemoriesCount = memories.length;
         let personalitySaveError = false;
-        const identityUpdatePayload = {};
-        if (result.action.set_personality) {
-          identityUpdatePayload.personality = result.action.set_personality;
-        }
-        if (!isVisionFollowup && freshStats.total_turns % 5 === 0) {
-          identityUpdatePayload.personality_deltas = { familiarity_percent: 1 };
-        }
-        if (result.action.remember) {
-          identityUpdatePayload.add_memory = result.action.remember;
-        }
-        if (result.action.set_preference) {
-          identityUpdatePayload.set_preference = result.action.set_preference;
-        }
-        if (Object.keys(identityUpdatePayload).length > 0) {
-          const saved = await this.ctx.blockConcurrencyWhile(async () => {
-            try {
-              return await saveIdentityUpdates(this.env, identityUpdatePayload, sessionId);
-            } catch {
-              // Catch inside blockConcurrencyWhile so DO is not terminated/reset on KV errors
-              return null;
-            }
-          });
-          if (saved && typeof saved === "object" && saved.personality && typeof saved.personality === "object") {
-            nextPersonality = saved.personality;
-          } else if (result.action.set_personality) {
-            personalitySaveError = true;
-            result.action.speech = `${result.action.speech} (Note: failed to save personality setting.)`;
-          }
-          if (saved && typeof saved.preferences === "object" && saved.preferences !== null) {
-            nextPreferences = saved.preferences;
-          }
-          if (Array.isArray(saved?.memories)) nextMemoriesCount = saved.memories.length;
-        }
         if (!isVisionFollowup) {
+          const persPayload = {};
+          if (result.action.set_personality) {
+            persPayload.personality = result.action.set_personality;
+          }
+          const explicitFamiliarity = Boolean(
+            result.action.set_personality &&
+            Object.prototype.hasOwnProperty.call(result.action.set_personality, "familiarity_percent")
+          );
+          if (!explicitFamiliarity && freshStats.total_turns % 5 === 0) {
+            persPayload.personality_deltas = { familiarity_percent: 1 };
+          }
+          if (Object.keys(persPayload).length > 0) {
+            const savedPers = await this.ctx.blockConcurrencyWhile(async () => {
+              try {
+                return await saveIdentityUpdates(this.env, persPayload, sessionId);
+              } catch {
+                return null;
+              }
+            });
+            if (savedPers && typeof savedPers === "object" && savedPers.personality && typeof savedPers.personality === "object") {
+              nextPersonality = savedPers.personality;
+            } else if (result.action.set_personality) {
+              personalitySaveError = true;
+              result.action.speech = `${result.action.speech} (Note: failed to save personality setting.)`;
+            }
+          }
+
+          const memPrefPayload = {};
+          if (result.action.remember) {
+            memPrefPayload.add_memory = result.action.remember;
+          }
+          if (result.action.set_preference) {
+            memPrefPayload.set_preference = result.action.set_preference;
+          }
+          if (Object.keys(memPrefPayload).length > 0) {
+            const savedMemPref = await this.ctx.blockConcurrencyWhile(async () => {
+              try {
+                return await saveIdentityUpdates(this.env, memPrefPayload, sessionId);
+              } catch {
+                return null;
+              }
+            });
+            if (savedMemPref && typeof savedMemPref.preferences === "object" && savedMemPref.preferences !== null) {
+              nextPreferences = savedMemPref.preferences;
+            }
+            if (Array.isArray(savedMemPref?.memories)) {
+              nextMemoriesCount = savedMemPref.memories.length;
+            }
+          }
+
           try {
-            await Promise.all([
-              this.ctx.storage.put("mood", freshMood),
-              this.ctx.storage.put("interaction_stats", freshStats),
-            ]);
+            await this.ctx.storage.put({ mood: freshMood, interaction_stats: freshStats });
           } catch {
             // Non-fatal DO storage commit error; action still delivers response
           }
         }
 
-        const skipInitialCaptureTts = Boolean(result.action.capture_camera && result.action.inspect_after_capture);
+        const skipInitialCaptureTts = Boolean(
+          msg.supports_camera_capture === true &&
+          result.action.capture_camera &&
+          result.action.inspect_after_capture
+        );
         const tts = (msg.include_tts !== false && !skipInitialCaptureTts)
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
@@ -1529,14 +1560,23 @@ export default {
         return jsonResponse({ status: "ok", session: sessionId, personality });
       }
       if (request.method === "POST") {
-        let body = null;
+        const id = env.TARS_SESSION.idFromName(sessionId);
+        const stub = env.TARS_SESSION.get(id);
+        const fwdUrl = new URL("/internal/identity", request.url);
+        fwdUrl.searchParams.set("session", sessionId);
+        const bodyText = await request.text();
+        let parsedBody = null;
         try {
-          body = await request.json();
+          parsedBody = JSON.parse(bodyText);
         } catch {
           return jsonResponse({ error: "invalid_json" }, 400);
         }
-        const personality = await savePersonality(env, body, sessionId);
-        return jsonResponse({ status: "ok", session: sessionId, personality });
+        const wrappedBody = JSON.stringify({ personality: parsedBody });
+        return stub.fetch(new Request(fwdUrl.toString(), {
+          method: "POST",
+          headers: request.headers,
+          body: wrappedBody,
+        }));
       }
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
