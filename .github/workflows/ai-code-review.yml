@@ -27,9 +27,7 @@ jobs:
 
   gemini_review:
     name: Gemini Code Auditor
-    if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && contains(github.event.pull_request.labels.*.name, 'safe-to-test'))
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: read

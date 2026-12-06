@@ -1212,6 +1212,7 @@ static volatile int32_t s_activeProximityGen = 0;
     PAEdgeWebSocketClient *_edgeClient;
     NSString *_edgeLastSpeech;
     NSString *_edgeLastProvider;
+    NSDictionary *_edgeLastLatency;
     NSUInteger _edgeSessionGen;
     NSUInteger _edgeTtsSeq;
 
@@ -1254,6 +1255,7 @@ static volatile int32_t s_activeProximityGen = 0;
     NSUInteger _wakeRingFilled;
     NSUInteger _wakeTriggerRingPos;
     NSUInteger _wakeSpeechSampleCount;
+    NSUInteger _wakeActiveVoiceSamples;
     NSTimeInterval _wakeLastVoiceTime;
     NSTimer *_wakeRestartTimer;
     NSTimer *_wakeResponseTimer;
@@ -4387,8 +4389,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 #define kWakePreRollSamples 6400
 #define kWakeMaxUtteranceSamples 240000
 #define kWakeLongUtteranceSamples 40000
-#define kWakeSilenceTimeoutShortSec 1.1
-#define kWakeSilenceTimeoutLongSec 1.6
+#define kWakeMinVoicedSamples 2400
+#define kWakeSilenceTimeoutShortSec 1.0
+#define kWakeSilenceTimeoutLongSec 1.5
 #define kWakeResponseTimeoutSec 20.0
 
 // Delivered strictly on CFRunLoopGetMain() via AudioQueueNewInput(..., CFRunLoopGetMain(), ...).
@@ -4492,6 +4495,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
             _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
             _wakeSpeechSampleCount = preRoll;
+            _wakeActiveVoiceSamples = count;
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS, floor %.1f dBFS)", dbfs, _wakeNoiseFloorDB);
             [self setWakeListeningVisualState:YES levelDB:dbfs];
         } else {
@@ -4506,6 +4510,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
     if (dbfs >= holdDB) {
         _wakeLastVoiceTime = now;
+        _wakeActiveVoiceSamples += count;
     }
 
     NSTimeInterval silenceHangover = (_wakeSpeechSampleCount >= kWakeLongUtteranceSamples)
@@ -4514,22 +4519,33 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     BOOL silenceElapsed = ((now - _wakeLastVoiceTime) >= silenceHangover);
     BOOL reachedMax = (_wakeSpeechSampleCount >= kWakeMaxUtteranceSamples);
     if (silenceElapsed || reachedMax) {
+        NSUInteger activeVoiceSamples = _wakeActiveVoiceSamples;
         NSUInteger captureSamples = MIN(_wakeSpeechSampleCount, _wakeRingFilled);
         captureSamples = MIN(captureSamples, (NSUInteger)kWakeRingSamples);
-        NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
         _wakeSpeechActive = NO;
         _wakeSpeechSampleCount = 0;
+        _wakeActiveVoiceSamples = 0;
         _wakePeakSpeechDB = -96.0f;
 
-        if (wavData && [wavData length] > 44) {
-            _wakeUtteranceInFlight = YES;
-            NSUInteger capturedGen = _wakeGen;
+        if (activeVoiceSamples < kWakeMinVoicedSamples) {
+            NSLog(@"[Wake] Dropped short transient (%lu voiced samples)", (unsigned long)activeVoiceSamples);
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self handleCapturedWakeWAVData:wavData generation:capturedGen];
-                [wavData release];
+                [self setWakeListeningVisualState:NO levelDB:-60.0f];
             });
-        } else if (wavData) {
-            [wavData release];
+        } else {
+            // WakeAudioInputCallback re-enqueues inBuffer unconditionally after this method returns.
+            NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
+
+            if (wavData && [wavData length] > 44) {
+                _wakeUtteranceInFlight = YES;
+                NSUInteger capturedGen = _wakeGen;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self handleCapturedWakeWAVData:wavData generation:capturedGen];
+                    [wavData release];
+                });
+            } else if (wavData) {
+                [wavData release];
+            }
         }
     } else {
         [self updateWakeWaveformLevel:dbfs];
@@ -4699,6 +4715,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeRingFilled = 0;
     _wakeTriggerRingPos = 0;
     _wakeSpeechSampleCount = 0;
+    _wakeActiveVoiceSamples = 0;
     _wakeSpeechActive = NO;
     _wakeNoiseFloorDB = -52.0f;
     _wakePeakSpeechDB = -96.0f;
@@ -4769,6 +4786,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeListeningActive = NO;
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
+    _wakeActiveVoiceSamples = 0;
     _wakeGen++;
 
     if (_wakeQueue) {
@@ -5091,6 +5109,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"wake_ignored"]) {
         [self clearWakeInFlight];
+        id sttMsObj = [json objectForKey:@"stt_ms"];
+        if ([sttMsObj respondsToSelector:@selector(intValue)]) {
+            [_edgeLastLatency release];
+            _edgeLastLatency = [@{ @"stt_ms": @([sttMsObj intValue]), @"wake_ignored": @(YES) } retain];
+        }
         NSLog(@"[Wake] Ignored non-wake speech");
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
         [self scheduleWakeListenerRestart:0.25];
@@ -5120,6 +5143,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         if ([provider isKindOfClass:[NSString class]]) {
             [_edgeLastProvider release];
             _edgeLastProvider = [provider copy];
+        }
+        NSDictionary *latency = [json objectForKey:@"latency"];
+        if ([latency isKindOfClass:[NSDictionary class]]) {
+            [_edgeLastLatency release];
+            _edgeLastLatency = [latency copy];
         }
 
         NSString *speech = [action objectForKey:@"speech"];
@@ -5326,6 +5354,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         @"edge_connected": (edgeSnap ? [edgeSnap objectForKey:@"connected"] : @(NO)),
         @"edge_endpoint": (edgeSnap ? [edgeSnap objectForKey:@"endpoint"] : @""),
         @"edge_last_provider": (_edgeLastProvider ? [[_edgeLastProvider copy] autorelease] : @""),
+        @"edge_last_latency": (_edgeLastLatency ? [[_edgeLastLatency copy] autorelease] : @{}),
         @"edge_last_speech": (_edgeLastSpeech ? [[_edgeLastSpeech copy] autorelease] : @""),
         @"edge_last_error": (edgeSnap ? [edgeSnap objectForKey:@"last_error"] : @""),
         @"identity_cached": @([persCopy count] > 0),
@@ -5435,6 +5464,8 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     _edgeLastSpeech = nil;
     [_edgeLastProvider release];
     _edgeLastProvider = nil;
+    [_edgeLastLatency release];
+    _edgeLastLatency = nil;
     [_cachedPersonality release];
     _cachedPersonality = nil;
     [_cachedMood release];

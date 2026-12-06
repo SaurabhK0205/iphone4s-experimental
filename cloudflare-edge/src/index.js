@@ -474,9 +474,9 @@ async function fetchWithBackoff(url, options, maxAttempts = 2) {
     try {
       const resp = await fetch(url, {
         ...options,
-        signal: options?.signal || AbortSignal.timeout(12000),
+        signal: options?.signal || AbortSignal.timeout(8000),
       });
-      if (resp.ok || (resp.status !== 429 && resp.status < 500)) {
+      if (resp.ok || resp.status < 500) {
         return resp;
       }
       lastResp = resp;
@@ -786,6 +786,9 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
       });
       if (!resp.ok) {
         lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
+        if (resp.status === 429) {
+          break;
+        }
         continue;
       }
       const data = await resp.json();
@@ -1280,6 +1283,7 @@ export class TarsSession extends DurableObject {
     };
 
     if (msgType === "turn") {
+      const turnStartMs = Date.now();
       const runTurn = async () => {
         try {
           const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
@@ -1299,13 +1303,16 @@ export class TarsSession extends DurableObject {
             return;
           }
 
+          let sttMs = 0;
           if (!transcript && audioB64) {
+            const sttStartMs = Date.now();
             const audioBytes = base64ToUint8Array(audioB64);
             transcript = await transcribeAudioCascade(audioBytes, this.env, { wakeCheck });
+            sttMs = Date.now() - sttStartMs;
           }
 
           if (wakeCheck && !matchesTarsWakePhrase(transcript)) {
-            safeSend({ type: "wake_ignored", transcript: transcript || "" });
+            safeSend({ type: "wake_ignored", transcript: transcript || "", stt_ms: sttMs });
             return;
           }
 
@@ -1349,6 +1356,7 @@ export class TarsSession extends DurableObject {
               () => thinkCloudflareAI(this.env, systemPrompt, history, transcript, "", ""),
             ];
 
+        const llmStartMs = Date.now();
         let result = null;
         const errors = [];
         for (const runTier of tiers) {
@@ -1359,6 +1367,7 @@ export class TarsSession extends DurableObject {
             errors.push(err instanceof Error ? err.message : String(err));
           }
         }
+        const llmMs = Date.now() - llmStartMs;
 
         if (!result) {
           safeSend({
@@ -1473,15 +1482,24 @@ export class TarsSession extends DurableObject {
           result.action.capture_camera &&
           result.action.inspect_after_capture
         );
-        const tts = (msg.include_tts !== false && !skipInitialCaptureTts)
+        const shouldTts = msg.include_tts !== false && !skipInitialCaptureTts;
+        const ttsStartMs = Date.now();
+        const tts = shouldTts
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
+        const ttsMs = shouldTts ? (Date.now() - ttsStartMs) : 0;
 
         safeSend({
           type: "action",
           transcript,
           action: result.action,
           provider: result.provider,
+          latency: {
+            stt_ms: sttMs,
+            llm_ms: llmMs,
+            tts_ms: ttsMs,
+            total_ms: Date.now() - turnStartMs,
+          },
           personality: nextPersonality,
           ...(personalitySaveError && !isVisionFollowup ? { personality_save_error: true } : {}),
           mood: freshMood,
@@ -1632,4 +1650,5 @@ export {
   kvKeyForSession,
   buildAbsenceQuipPrompt,
   matchesTarsWakePhrase,
+  fetchWithBackoff,
 };

@@ -245,3 +245,31 @@ test("normalizeTarsAction validates capture_camera, inspect_after_capture, and s
   assert.equal(invalid.inspect_after_capture, undefined);
   assert.equal(invalid.set_personality, undefined);
 });
+
+test("fetchWithBackoff fails over immediately on HTTP 429 and retries 5xx", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    let calls429 = 0;
+    globalThis.fetch = async () => {
+      calls429 += 1;
+      return new Response("rate limited", { status: 429 });
+    };
+    const resp429 = await edge.fetchWithBackoff("https://example.com/test", {}, 3);
+    assert.equal(resp429.status, 429);
+    assert.equal(calls429, 1);
+
+    let calls503 = 0;
+    globalThis.fetch = async () => {
+      calls503 += 1;
+      if (calls503 < 2) {
+        return new Response("unavailable", { status: 503 });
+      }
+      return new Response("ok", { status: 200 });
+    };
+    const resp503 = await edge.fetchWithBackoff("https://example.com/test", {}, 2);
+    assert.equal(resp503.status, 200);
+    assert.equal(calls503, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
