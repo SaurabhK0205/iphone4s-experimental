@@ -3323,6 +3323,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         if (prevState == MonolithPowerStateObsidianStandby) {
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
             [self playSoundNamed:@"tock"];
+            [self emitEdgeEvent:@"absence_return" requestQuip:YES];
         }
         [self setExpression:@"neutral" duration:0.22];
         [self lookAtX:0.0f y:0.0f duration:0.20];
@@ -3789,7 +3790,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _pendingProactiveResponse = NO;
         _ignoreStreak++;
         if (_ignoreStreak % 2 == 0) {
-            [self emitEdgeEvent:@"ignored_prompt"];
+            [self emitEdgeEvent:@"ignored_prompt" requestQuip:(_ignoreStreak >= 4)];
         }
     }
 
@@ -3822,6 +3823,16 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
     if ([ev isEqualToString:@"proactive_glance"]) {
         [self triggerProactiveCuriosityGlance];
+        return YES;
+    }
+    if ([ev isEqualToString:@"absence_return"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        [self emitEdgeEvent:@"absence_return" requestQuip:YES];
+        return YES;
+    }
+    if ([ev isEqualToString:@"ignored_prompt"]) {
+        _ignoreStreak++;
+        [self emitEdgeEvent:@"ignored_prompt" requestQuip:YES];
         return YES;
     }
     return NO;
@@ -3911,6 +3922,23 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [snapshotCopy release];
         }
     });
+
+    if ([mood isKindOfClass:[NSDictionary class]]) {
+        id annoyObj = [mood objectForKey:@"annoyance"];
+        id warmObj = [mood objectForKey:@"warmth"];
+        float annoy = [annoyObj respondsToSelector:@selector(floatValue)] ? [annoyObj floatValue] : 0.0f;
+        float warm = [warmObj respondsToSelector:@selector(floatValue)] ? [warmObj floatValue] : 50.0f;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_statusDot || self->_powerState != MonolithPowerStateActive) return;
+            if (annoy >= 60.0f) {
+                self->_statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.15 alpha:1.0];
+            } else if (warm >= 70.0f) {
+                self->_statusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.95 blue:0.68 alpha:1.0];
+            } else {
+                self->_statusDot.backgroundColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:1.0];
+            }
+        });
+    }
 }
 
 - (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera {
@@ -3987,30 +4015,18 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSTimeInterval clamped = (duration >= 1.0 && duration <= 10.0) ? duration : 3.0;
     NSUInteger targetGen = _edgeSessionGen;
     PAEdgeWebSocketClient *targetClient = _edgeClient;
+    NSString *cam = ([_activeCamera isEqualToString:@"back"]) ? @"back" : @"front";
 
     [self registerUserActivityWithReason:@"edge_voice_turn"];
     [self setExpression:@"curious"];
-    [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:@"Recording voice..."];
+    [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:(withVision ? @"Recording voice + vision..." : @"Recording voice...")];
 
-    [self recordAudioDuration:clamped completion:^(NSString *path, NSUInteger size, NSError *err) {
-        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
-            NSLog(@"[EdgeWS] Dropping voice payload for stale session");
-            return;
-        }
-        if (err || !path || size == 0) {
-            NSLog(@"[EdgeWS] Voice recording failed: %@", err ? [err localizedDescription] : @"empty_recording");
-            if (self->_statusSubtitleLabel) {
-                self->_statusSubtitleLabel.text = @"Voice capture failed";
-            }
-            [self setExpression:@"neutral"];
-            return;
-        }
-
+    void (^dispatchVoicePayload)(NSString *, NSString *) = ^(NSString *audioPath, NSString *imagePath) {
         [self setExpression:@"thinking"];
-        [self setStatusTitle:@"EDGE MONOLITH // THINKING" subtitle:@"Sending voice to edge..."];
+        [self setStatusTitle:@"EDGE MONOLITH // THINKING" subtitle:(imagePath ? @"Sending voice + vision..." : @"Sending voice to edge...")];
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            NSData *audioData = [NSData dataWithContentsOfFile:path];
+            NSData *audioData = [NSData dataWithContentsOfFile:audioPath];
             if (!audioData || [audioData length] == 0) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
@@ -4034,12 +4050,52 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [payload setObject:b64 forKey:@"audio_b64"];
             [payload setObject:@(YES) forKey:@"include_tts"];
 
+            if (imagePath) {
+                NSData *imgData = [NSData dataWithContentsOfFile:imagePath];
+                if (imgData && [imgData length] > 0) {
+                    NSString *imgB64 = [targetClient base64EncodeData:imgData];
+                    if (imgB64 && [imgB64 length] > 0) {
+                        NSString *key = [cam isEqualToString:@"back"] ? @"back_image_b64" : @"front_image_b64";
+                        [payload setObject:imgB64 forKey:key];
+                    }
+                }
+            }
+
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
                     [targetClient sendJSON:payload];
                 }
             });
         });
+    };
+
+    [self recordAudioDuration:clamped completion:^(NSString *path, NSUInteger size, NSError *err) {
+        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+            NSLog(@"[EdgeWS] Dropping voice payload for stale session");
+            return;
+        }
+        if (err || !path || size == 0) {
+            NSLog(@"[EdgeWS] Voice recording failed: %@", err ? [err localizedDescription] : @"empty_recording");
+            if (self->_statusSubtitleLabel) {
+                self->_statusSubtitleLabel.text = @"Voice capture failed";
+            }
+            [self setExpression:@"neutral"];
+            return;
+        }
+
+        if (!withVision) {
+            dispatchVoicePayload(path, nil);
+            return;
+        }
+
+        NSString *audioPathCopy = [[path copy] autorelease];
+        [self takeSnapshot:cam completion:^(NSString *imgPath, NSUInteger imgSize, NSError *imgErr) {
+            if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+                return;
+            }
+            NSString *validImg = (!imgErr && imgPath && imgSize > 0) ? imgPath : nil;
+            dispatchVoicePayload(audioPathCopy, validImg);
+        }];
     }];
     return YES;
 }

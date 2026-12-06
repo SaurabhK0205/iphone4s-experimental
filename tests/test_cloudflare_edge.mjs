@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return { url: "cloudflare:workers", shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "cloudflare:workers") {
+      return {
+        format: "module",
+        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const edge = await import("../cloudflare-edge/src/index.js");
+
+test("clampPercent bounds values between 0 and 100", () => {
+  assert.equal(edge.clampPercent(120, 50), 100);
+  assert.equal(edge.clampPercent(-15, 50), 0);
+  assert.equal(edge.clampPercent(42.6, 50), 43);
+  assert.equal(edge.clampPercent("bad", 50), 50);
+});
+
+test("rejectEmDashes throws on em and en dashes and passes clean ASCII", () => {
+  assert.throws(() => edge.rejectEmDashes("Hello \u2014 world"), /banned em-dash/);
+  assert.throws(() => edge.rejectEmDashes("Hello \u2013 world"), /banned em-dash/);
+  assert.equal(edge.rejectEmDashes("Clean ASCII."), "Clean ASCII.");
+});
+
+test("applyPersonalityDeltas clamps per-turn delta to +/-3 and total to 0..100", () => {
+  const base = {
+    humor_percent: 75,
+    honesty_percent: 90,
+    sarcasm_percent: 60,
+    curiosity_percent: 70,
+    warmth_percent: 45,
+    patience_percent: 80,
+    irritability_percent: 20,
+    sociability_percent: 65,
+  };
+  const next = edge.applyPersonalityDeltas(base, {
+    sarcasm_percent: 10,
+    irritability_percent: -5,
+    humor_percent: 0,
+  });
+  assert.equal(next.sarcasm_percent, 63);
+  assert.equal(next.irritability_percent, 17);
+  assert.equal(next.humor_percent, 75);
+});
+
+test("decayMood decays annoyance toward 0 and increases boredom over elapsed minutes", () => {
+  const now = 1_700_000_000_000;
+  const tenMinAgo = now - 10 * 60 * 1000;
+  const personality = { curiosity_percent: 70, warmth_percent: 50 };
+  const decayed = edge.decayMood(
+    { annoyance: 50, curiosity: 70, boredom: 10, warmth: 50, updated_at: tenMinAgo },
+    personality,
+    now
+  );
+  assert.equal(decayed.annoyance, 25);
+  assert.equal(decayed.boredom, 15);
+  assert.equal(decayed.updated_at, now);
+});
+
+test("selectRelevantMemories prioritizes keyword matches and recent entries", () => {
+  const memories = [
+    { summary: "User likes espresso in the morning", ts: 100 },
+    { summary: "User prefers dark themes", ts: 200 },
+    { summary: "User works on iPhone 4S hardware", ts: 300 },
+  ];
+  const picked = edge.selectRelevantMemories(memories, "Tell me about my iPhone", 2);
+  assert.equal(picked.length, 2);
+  assert.equal(picked[0].summary, "User works on iPhone 4S hardware");
+});
+
+test("normalizeTarsAction extracts JSON action and normalizes expression", () => {
+  const parsed = edge.normalizeTarsAction(
+    '```json\n{"speech":"Systems nominal - ready.","expression":"happy","look_at":[0.2,-0.1],"torch":false,"haptic":"pulse"}\n```'
+  );
+  assert.equal(parsed.speech, "Systems nominal - ready.");
+  assert.equal(parsed.expression, "happy");
+  assert.deepEqual(parsed.look_at, [0.2, -0.1]);
+  assert.equal(parsed.torch, false);
+  assert.equal(parsed.haptic, "pulse");
+});
+
+test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () => {
+  const prompt = edge.buildSystemPrompt(
+    { humor_percent: 75, honesty_percent: 90, sarcasm_percent: 60 },
+    { mood: { annoyance: 10, curiosity: 70, boredom: 5, warmth: 50 }, absence_seconds: 0 }
+  );
+  assert.match(prompt, /Humor=75%/);
+  assert.match(prompt, /Honesty=90%/);
+  assert.ok(!prompt.includes("\u2014"));
+  assert.ok(!prompt.includes("\u2013"));
+});
