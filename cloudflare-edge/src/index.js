@@ -366,7 +366,7 @@ let groqOrpheusBlockedUntil = 0;
 async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
   if (!env.GROQ_API_KEY || Date.now() < groqOrpheusBlockedUntil) return null;
   const chunks = splitSpeechChunks(text, 200);
-  if (chunks.length === 0 || chunks.length > 5) return null;
+  if (chunks.length === 0 || chunks.length > 3) return null;
   try {
     const wavParts = [];
     let totalBytes = 0;
@@ -443,10 +443,10 @@ async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
 }
 
 async function synthesizeSpeechB64(env, text, speaker = "draco") {
-  if (typeof text !== "string" || !text.trim()) {
+  if (typeof text !== "string" || !text.trim() || text.length > 500) {
     return null;
   }
-  const clean = text.trim().slice(0, 750);
+  const clean = text.trim();
   const groqVoice = speaker === "daniel" ? "daniel" : "troy";
   const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);
   if (orpheus) return orpheus;
@@ -591,32 +591,47 @@ function buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, b
 async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.GROQ_API_KEY) throw new Error("GROQ_API_KEY missing");
   const hasVision = Boolean(frontImageB64 || backImageB64);
-  const model = hasVision ? "qwen/qwen3.8-27b" : "openai/gpt-oss-120b";
-  const body = {
-    model,
-    messages: buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64),
-    temperature: 0.6,
-    max_tokens: 320,
-  };
-  if (!hasVision) {
-    body.response_format = { type: "json_object" };
+  const models = hasVision
+    ? ["meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3.8-27b"]
+    : ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+  const messages = buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64);
+  let lastErr = null;
+  for (const model of models) {
+    const body = {
+      model,
+      messages,
+      temperature: 0.6,
+      max_tokens: 320,
+    };
+    if (!hasVision) {
+      body.response_format = { type: "json_object" };
+    }
+    try {
+      const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GROQ_API_KEY}`,
+          "Content-Type": "application/json",
+          "User-Agent": "TARS-PhysicalAgent/1.0",
+        },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) {
+        lastErr = new Error(`Groq ${model} HTTP ${resp.status}`);
+        continue;
+      }
+      const data = await resp.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (!content) {
+        lastErr = new Error(`Empty Groq ${model} response`);
+        continue;
+      }
+      return { action: normalizeTarsAction(content), provider: `groq:${model}` };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
   }
-  const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.GROQ_API_KEY}`,
-      "Content-Type": "application/json",
-      "User-Agent": "TARS-PhysicalAgent/1.0",
-    },
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) {
-    throw new Error(`Groq chat HTTP ${resp.status}`);
-  }
-  const data = await resp.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("Empty Groq response");
-  return { action: normalizeTarsAction(content), provider: "groq" };
+  throw lastErr || new Error("All Groq models failed");
 }
 
 async function thinkCloudflareAI(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
