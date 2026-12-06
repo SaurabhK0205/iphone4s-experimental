@@ -4531,9 +4531,11 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
+    UInt32 defaultToSpeaker = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
+    [session setActive:YES error:nil];
     UInt32 audioRouteOverride = kAudioSessionOverrideAudioRoute_Speaker;
     AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(audioRouteOverride), &audioRouteOverride);
-    [session setActive:YES error:nil];
 
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));

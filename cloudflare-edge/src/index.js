@@ -138,7 +138,8 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
 function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
-  return /\b(?:tars|tarz|tares|tar's|t\.a\.r\.s)\b/i.test(normalized);
+  return /\b(?:tars|tarz|tares|tors|taurs|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
+    /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized);
 }
 
 function jsonResponse(payload, status = 200) {
@@ -470,6 +471,8 @@ async function transcribeWithGroq(audioBytes, apiKey) {
   const blob = new Blob([audioBytes], { type: "audio/wav" });
   form.append("file", blob, "audio.wav");
   form.append("model", "whisper-large-v3-turbo");
+  form.append("language", "en");
+  form.append("prompt", "TARS, Hey TARS, Hi TARS, Oh TARS, Stupid TARS, T.A.R.S.");
   form.append("response_format", "json");
 
   const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/audio/transcriptions", {
