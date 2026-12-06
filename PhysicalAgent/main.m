@@ -1259,7 +1259,9 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimer *_wakeResponseTimer;
     NSUInteger _wakeGen;
     float _wakeNoiseFloorDB;
+    float _wakePeakSpeechDB;
     BOOL _edgeWakeCheckSupported;
+    NSString *_lastCapturedPhotoPath;
 }
 
 - (BOOL)startWakeListener;
@@ -1273,6 +1275,7 @@ static volatile int32_t s_activeProximityGen = 0;
 - (void)clearWakeInFlight;
 - (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs;
 - (void)updateWakeWaveformLevel:(float)dbfs;
+- (void)executeActionCameraCapture:(NSString *)camera inspect:(BOOL)inspect originalTranscript:(NSString *)origTranscript;
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision;
@@ -1620,7 +1623,9 @@ static volatile int32_t s_activeProximityGen = 0;
     _wakeRingBuffer = NULL;
     _wakeGen = 0;
     _wakeNoiseFloorDB = -52.0f;
+    _wakePeakSpeechDB = -96.0f;
     _edgeWakeCheckSupported = NO;
+    _lastCapturedPhotoPath = nil;
     if (_activeCamera) {
         [_activeCamera release];
         _activeCamera = nil;
@@ -4256,6 +4261,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [payload setObject:@"turn" forKey:@"type"];
             [payload setObject:b64 forKey:@"audio_b64"];
             [payload setObject:@(YES) forKey:@"include_tts"];
+            [payload setObject:@(YES) forKey:@"supports_camera_capture"];
 
             if (imagePath) {
                 NSData *imgData = [NSData dataWithContentsOfFile:imagePath];
@@ -4475,13 +4481,14 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         return;
     }
 
-    float onsetDB = fmaxf(-36.0f, _wakeNoiseFloorDB + 10.0f);
-    float holdDB = fmaxf(-42.0f, _wakeNoiseFloorDB + 6.0f);
+    float onsetDB = fmaxf(-34.0f, _wakeNoiseFloorDB + 10.0f);
+    float holdDB = fmaxf(-38.0f, fmaxf(_wakeNoiseFloorDB + 7.0f, _wakePeakSpeechDB - 14.0f));
 
     if (!_wakeSpeechActive) {
         if (dbfs >= onsetDB) {
             _wakeSpeechActive = YES;
             _wakeLastVoiceTime = now;
+            _wakePeakSpeechDB = dbfs;
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
             _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
             _wakeSpeechSampleCount = preRoll;
@@ -4494,6 +4501,9 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
 
     _wakeSpeechSampleCount += count;
+    if (dbfs > _wakePeakSpeechDB) {
+        _wakePeakSpeechDB = dbfs;
+    }
     if (dbfs >= holdDB) {
         _wakeLastVoiceTime = now;
     }
@@ -4509,6 +4519,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
         _wakeSpeechActive = NO;
         _wakeSpeechSampleCount = 0;
+        _wakePeakSpeechDB = -96.0f;
 
         if (wavData && [wavData length] > 44) {
             _wakeUtteranceInFlight = YES;
@@ -4639,7 +4650,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             @"type": @"turn",
             @"audio_b64": b64,
             @"wake_check": @(YES),
-            @"include_tts": @(YES)
+            @"include_tts": @(YES),
+            @"supports_camera_capture": @(YES)
         };
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL valid = (targetGen == self->_edgeSessionGen &&
@@ -4689,6 +4701,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechSampleCount = 0;
     _wakeSpeechActive = NO;
     _wakeNoiseFloorDB = -52.0f;
+    _wakePeakSpeechDB = -96.0f;
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
@@ -4807,6 +4820,236 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     return _wakeListeningActive;
 }
 
+- (NSString *)persistCapturedPhotoFromPath:(NSString *)tmpPath camera:(NSString *)cam {
+    if (!tmpPath) return nil;
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docsDir = ([docs count] > 0) ? [docs objectAtIndex:0] : @"/tmp";
+    NSString *capDir = [docsDir stringByAppendingPathComponent:@"Captures"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:capDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    NSString *destName = [NSString stringWithFormat:@"capture_%lld_%@.jpg", ts, cam ? cam : @"photo"];
+    NSString *destPath = [capDir stringByAppendingPathComponent:destName];
+    if ([fm copyItemAtPath:tmpPath toPath:destPath error:nil]) {
+        [fm removeItemAtPath:tmpPath error:nil];
+        [_lastCapturedPhotoPath release];
+        _lastCapturedPhotoPath = [destPath copy];
+        NSArray *files = [[fm contentsOfDirectoryAtPath:capDir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        if ([files count] > 30) {
+            NSUInteger toRemove = [files count] - 30;
+            for (NSUInteger i = 0; i < toRemove; i++) {
+                [fm removeItemAtPath:[capDir stringByAppendingPathComponent:[files objectAtIndex:i]] error:nil];
+            }
+        }
+        return destPath;
+    }
+    return tmpPath;
+}
+
+static NSData *BoundedVisionJPEGData(NSData *rawData) {
+    if (!rawData || [rawData length] == 0) return nil;
+    if ([rawData length] <= 512 * 1024) return rawData;
+    UIImage *img = [UIImage imageWithData:rawData];
+    if (!img) return nil;
+    CGSize sz = img.size;
+    CGFloat maxDim = 640.0f;
+    CGFloat scale = (sz.width > maxDim || sz.height > maxDim)
+        ? MIN(maxDim / MAX(1.0f, sz.width), maxDim / MAX(1.0f, sz.height))
+        : 1.0f;
+    CGSize target = CGSizeMake(floorf(sz.width * scale), floorf(sz.height * scale));
+    UIGraphicsBeginImageContextWithOptions(target, YES, 1.0f);
+    [img drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    UIImage *scaled = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    NSData *jpeg = scaled ? UIImageJPEGRepresentation(scaled, 0.68f) : nil;
+    CGSize outputSize = target;
+    while (jpeg && [jpeg length] > 512 * 1024 && outputSize.width > 160.0f && outputSize.height > 160.0f) {
+        outputSize = CGSizeMake(floorf(outputSize.width * 0.8f), floorf(outputSize.height * 0.8f));
+        UIGraphicsBeginImageContextWithOptions(outputSize, YES, 1.0f);
+        [scaled drawInRect:CGRectMake(0, 0, outputSize.width, outputSize.height)];
+        UIImage *smaller = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        if (!smaller) break;
+        scaled = smaller;
+        jpeg = UIImageJPEGRepresentation(scaled, 0.68f);
+    }
+    return (jpeg && [jpeg length] <= 512 * 1024) ? jpeg : nil;
+}
+
+- (void)dispatchCapturedImagesForInspection:(NSDictionary *)camPaths
+                         originalTranscript:(NSString *)origTranscript
+                                 sessionGen:(NSUInteger)targetGen
+                                 edgeClient:(PAEdgeWebSocketClient *)client {
+    if (!camPaths || [camPaths count] == 0 || !client) {
+        return;
+    }
+    DeskCompanionViewController *blockSelf = [self retain];
+    PAEdgeWebSocketClient *retainedClient = [client retain];
+    NSDictionary *pathsCopy = [camPaths copy];
+    NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            [payload setObject:@"turn" forKey:@"type"];
+            [payload setObject:@(YES) forKey:@"include_tts"];
+            [payload setObject:@(YES) forKey:@"is_vision_followup"];
+
+            NSUInteger attached = 0;
+            NSString *frontPath = [[pathsCopy objectForKey:@"front"] retain];
+            if ([frontPath isKindOfClass:[NSString class]]) {
+                NSData *d = BoundedVisionJPEGData([NSData dataWithContentsOfFile:frontPath]);
+                NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
+                if (b64 && [b64 length] > 0) {
+                    [payload setObject:b64 forKey:@"front_image_b64"];
+                    attached++;
+                }
+            }
+            [frontPath release];
+            NSString *backPath = [[pathsCopy objectForKey:@"back"] retain];
+            if ([backPath isKindOfClass:[NSString class]]) {
+                NSData *d = BoundedVisionJPEGData([NSData dataWithContentsOfFile:backPath]);
+                NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
+                if (b64 && [b64 length] > 0) {
+                    [payload setObject:b64 forKey:@"back_image_b64"];
+                    attached++;
+                }
+            }
+            [backPath release];
+            [pathsCopy release];
+
+            if (attached > 0) {
+                NSString *promptText = ([transcriptCopy length] > 0)
+                    ? [NSString stringWithFormat:@"Analyze the captured photo(s) for user request: \"%@\". Tell the user clearly what you see.", transcriptCopy]
+                    : @"Analyze the captured photo(s) and tell the user clearly what you see.";
+                [payload setObject:promptText forKey:@"text"];
+            }
+
+            NSDictionary *finalPayload = (attached > 0) ? [payload retain] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!finalPayload) {
+                    if (blockSelf->_statusSubtitleLabel) {
+                        blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
+                    }
+                    [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Photo encoding failed"];
+                    [blockSelf playSoundNamed:@"tink"];
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                    [blockSelf scheduleWakeListenerRestart:0.8];
+                } else {
+                    BOOL sent = NO;
+                    if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                        sent = [retainedClient sendJSON:finalPayload];
+                    }
+                    if (!sent) {
+                        [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Vision inspection send failed"];
+                        [blockSelf playSoundNamed:@"tink"];
+                        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                        [blockSelf scheduleWakeListenerRestart:0.8];
+                    } else {
+                        if (blockSelf->_wakeResponseTimer) {
+                            [blockSelf->_wakeResponseTimer invalidate];
+                            blockSelf->_wakeResponseTimer = nil;
+                        }
+                        blockSelf->_wakeResponseTimer = [NSTimer scheduledTimerWithTimeInterval:kWakeResponseTimeoutSec
+                                                                                        target:blockSelf
+                                                                                      selector:@selector(onWakeResponseTimeout:)
+                                                                                      userInfo:nil
+                                                                                       repeats:NO];
+                    }
+                    [finalPayload release];
+                }
+                [retainedClient release];
+                [transcriptCopy release];
+                [blockSelf release];
+            });
+        }
+    });
+}
+
+- (void)executeActionCameraCapture:(NSString *)camera inspect:(BOOL)inspect originalTranscript:(NSString *)origTranscript {
+    NSString *cleanCam = [[camera lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL captureBoth = [cleanCam isEqualToString:@"both"];
+    NSString *firstCam = [cleanCam isEqualToString:@"front"] ? @"front" : @"back";
+
+    DeskCompanionViewController *blockSelf = [self retain];
+    NSUInteger targetGen = _edgeSessionGen;
+    PAEdgeWebSocketClient *targetClient = [_edgeClient retain];
+    NSString *firstCopy = [firstCam copy];
+    NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
+
+    [self takeSnapshot:firstCam completion:^(NSString *imgPath, NSUInteger imgSize, NSError *imgErr) {
+        if (imgErr || !imgPath || imgSize == 0) {
+            NSLog(@"[Action] Camera capture (%@) failed: %@", firstCopy, imgErr ? [imgErr localizedDescription] : @"empty");
+            [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Camera capture failed"];
+            [blockSelf playSoundNamed:@"tink"];
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+            if (inspect) {
+                [blockSelf scheduleWakeListenerRestart:0.8];
+            }
+            [targetClient release];
+            [firstCopy release];
+            [transcriptCopy release];
+            [blockSelf release];
+            return;
+        }
+
+        NSString *savedFirst = [blockSelf persistCapturedPhotoFromPath:imgPath camera:firstCopy];
+        NSLog(@"[Action] Captured %@ photo (%lu bytes): %@", firstCopy, (unsigned long)imgSize, savedFirst);
+
+        if (captureBoth) {
+            NSString *firstPathCopy = [(savedFirst ? savedFirst : imgPath) copy];
+            [blockSelf takeSnapshot:@"front" completion:^(NSString *frontPath, NSUInteger frontSize, NSError *frontErr) {
+                if (frontErr || !frontPath || frontSize == 0) {
+                    NSLog(@"[Action] Front camera capture failed in both mode: %@", frontErr ? [frontErr localizedDescription] : @"empty");
+                    [firstPathCopy release];
+                    [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Front camera capture failed"];
+                    [blockSelf playSoundNamed:@"tink"];
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                    if (inspect) {
+                        [blockSelf scheduleWakeListenerRestart:0.8];
+                    }
+                    [targetClient release];
+                    [firstCopy release];
+                    [transcriptCopy release];
+                    [blockSelf release];
+                    return;
+                }
+                NSString *savedFront = [blockSelf persistCapturedPhotoFromPath:frontPath camera:@"front"];
+                NSLog(@"[Action] Captured front photo (%lu bytes): %@", (unsigned long)frontSize, savedFront);
+                NSDictionary *paths = @{
+                    @"back": firstPathCopy,
+                    @"front": (savedFront ? savedFront : frontPath)
+                };
+                [firstPathCopy release];
+                if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
+                    [blockSelf dispatchCapturedImagesForInspection:paths
+                                                originalTranscript:transcriptCopy
+                                                        sessionGen:targetGen
+                                                        edgeClient:targetClient];
+                }
+                [targetClient release];
+                [firstCopy release];
+                [transcriptCopy release];
+                [blockSelf release];
+            }];
+            return;
+        }
+
+        if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
+            NSDictionary *paths = @{ firstCopy: (savedFirst ? savedFirst : imgPath) };
+            [blockSelf dispatchCapturedImagesForInspection:paths
+                                        originalTranscript:transcriptCopy
+                                                sessionGen:targetGen
+                                                edgeClient:targetClient];
+        }
+        [targetClient release];
+        [firstCopy release];
+        [transcriptCopy release];
+        [blockSelf release];
+    }];
+}
+
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
     if (client != _edgeClient) return;
     _edgeWakeCheckSupported = NO;
@@ -4921,6 +5164,17 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             }
         }
 
+        NSString *captureCam = [action objectForKey:@"capture_camera"];
+        BOOL willInspectCapture = NO;
+        if ([captureCam isKindOfClass:[NSString class]] && [captureCam length] > 0) {
+            id inspectObj = [action objectForKey:@"inspect_after_capture"];
+            willInspectCapture = ([inspectObj isKindOfClass:[NSNumber class]] && [inspectObj boolValue]);
+            NSString *origTranscript = [json objectForKey:@"transcript"];
+            [self executeActionCameraCapture:captureCam
+                                     inspect:willInspectCapture
+                          originalTranscript:([origTranscript isKindOfClass:[NSString class]] ? origTranscript : @"")];
+        }
+
         NSString *ttsB64 = [json objectForKey:@"tts_audio_b64"];
         if ([ttsB64 isKindOfClass:[NSString class]] && [ttsB64 length] > 0) {
             NSUInteger targetGen = _edgeSessionGen;
@@ -4953,7 +5207,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                     });
                 });
             });
-        } else {
+        } else if (!willInspectCapture) {
             [self setSpeaking:YES];
             [self playSoundNamed:@"chirp"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -5063,6 +5317,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         @"last_front_luminance": @(_lastFrontLuminance),
         @"last_rear_luminance": @(_lastRearLuminance),
         @"last_rear_snapshot": (_lastRearSnapshotPath ? _lastRearSnapshotPath : @""),
+        @"last_captured_photo": (_lastCapturedPhotoPath ? _lastCapturedPhotoPath : @""),
         @"torch_available": @(YES),
         @"speaker_available": @(YES),
         @"microphone_available": @(YES),
@@ -5223,6 +5478,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _activeCamera = nil;
     [_lastRearSnapshotPath release];
     _lastRearSnapshotPath = nil;
+    [_lastCapturedPhotoPath release];
+    _lastCapturedPhotoPath = nil;
     if (_audioTimeoutTimer) {
         [_audioTimeoutTimer invalidate];
         _audioTimeoutTimer = nil;

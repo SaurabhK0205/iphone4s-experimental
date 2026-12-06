@@ -203,3 +203,45 @@ test("matchesTarsWakePhrase accepts natural TARS address variants and rejects un
     assert.equal(edge.matchesTarsWakePhrase(phrase), false, `Expected no wake match for: ${phrase}`);
   }
 });
+
+test("normalizeTarsAction validates capture_camera, inspect_after_capture, and set_personality", () => {
+  const act = edge.normalizeTarsAction(JSON.stringify({
+    speech: "Adjusting humor to 50 percent and capturing rear camera.",
+    expression: "skeptical",
+    capture_camera: "BACK",
+    inspect_after_capture: true,
+    set_personality: {
+      humor_percent: 50,
+      sarcasm_percent: 140,
+      unknown_trait: 99,
+    },
+  }));
+  assert.equal(act.capture_camera, "back");
+  assert.equal(act.inspect_after_capture, true);
+  assert.deepEqual(act.set_personality, { humor_percent: 50, sarcasm_percent: 100 });
+
+  const both = edge.normalizeTarsAction(JSON.stringify({
+    speech: "Capturing both cameras.",
+    capture_camera: "both",
+    inspect_after_capture: "false",
+    set_personality: {
+      humor_percent: null,
+      honesty_percent: false,
+      sarcasm_percent: "50",
+      curiosity_percent: 80,
+    },
+  }));
+  assert.equal(both.capture_camera, "both");
+  assert.equal(both.inspect_after_capture, false);
+  assert.deepEqual(both.set_personality, { curiosity_percent: 80 });
+
+  const invalid = edge.normalizeTarsAction(JSON.stringify({
+    speech: "All clear.",
+    capture_camera: "invalid_cam",
+    inspect_after_capture: true,
+    set_personality: { unknown_trait: 10 },
+  }));
+  assert.equal(invalid.capture_camera, undefined);
+  assert.equal(invalid.inspect_after_capture, undefined);
+  assert.equal(invalid.set_personality, undefined);
+});
