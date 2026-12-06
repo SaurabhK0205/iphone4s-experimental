@@ -442,6 +442,39 @@ async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
   }
 }
 
+async function synthesizeWithGoogleTranslateTTS(text) {
+  const chunks = splitSpeechChunks(text, 190);
+  if (chunks.length === 0 || chunks.length > 3) return null;
+  try {
+    const mp3Parts = [];
+    let totalBytes = 0;
+    for (const chunk of chunks) {
+      const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${encodeURIComponent(chunk)}`;
+      const resp = await fetch(url, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) return null;
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes.length === 0) return null;
+      totalBytes += bytes.length;
+      if (totalBytes > 384 * 1024) return null;
+      mp3Parts.push(bytes);
+    }
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of mp3Parts) {
+      combined.set(part, offset);
+      offset += part.length;
+    }
+    const b64 = uint8ArrayToBase64(combined);
+    if (b64.length > 768 * 1024) return null;
+    return { audio_b64: b64, format: "mp3", provider: "gtts-fallback" };
+  } catch {
+    return null;
+  }
+}
+
 async function synthesizeSpeechB64(env, text, speaker = "draco") {
   if (typeof text !== "string" || !text.trim() || text.length > 500) {
     return null;
@@ -456,7 +489,10 @@ async function synthesizeSpeechB64(env, text, speaker = "draco") {
   if (aura2) return aura2;
 
   const aura1Speaker = speaker === "angus" ? "angus" : "orion";
-  return synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", aura1Speaker);
+  const aura1 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", aura1Speaker);
+  if (aura1) return aura1;
+
+  return synthesizeWithGoogleTranslateTTS(clean);
 }
 
 function base64ToUint8Array(b64) {
@@ -593,10 +629,12 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
   const hasVision = Boolean(frontImageB64 || backImageB64);
   const models = hasVision
     ? ["qwen/qwen3.8-27b", "meta-llama/llama-4-scout-17b-16e-instruct"]
-    : ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"];
+    : ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile", "qwen/qwen3.8-27b"];
   const messages = buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64);
+  const deadlineMs = Date.now() + 14000;
   let lastErr = null;
   for (const model of models) {
+    if (Date.now() > deadlineMs) break;
     const body = {
       model,
       messages,
