@@ -4855,65 +4855,69 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-        [payload setObject:@"turn" forKey:@"type"];
-        [payload setObject:@(YES) forKey:@"include_tts"];
-        [payload setObject:@(YES) forKey:@"is_vision_followup"];
+        @autoreleasepool {
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            [payload setObject:@"turn" forKey:@"type"];
+            [payload setObject:@(YES) forKey:@"include_tts"];
+            [payload setObject:@(YES) forKey:@"is_vision_followup"];
 
-        NSUInteger attached = 0;
-        NSString *frontPath = [pathsCopy objectForKey:@"front"];
-        if ([frontPath isKindOfClass:[NSString class]]) {
-            NSData *d = [NSData dataWithContentsOfFile:frontPath];
-            NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
-            if (b64 && [b64 length] > 0) {
-                [payload setObject:b64 forKey:@"front_image_b64"];
-                attached++;
-            }
-        }
-        NSString *backPath = [pathsCopy objectForKey:@"back"];
-        if ([backPath isKindOfClass:[NSString class]]) {
-            NSData *d = [NSData dataWithContentsOfFile:backPath];
-            NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
-            if (b64 && [b64 length] > 0) {
-                [payload setObject:b64 forKey:@"back_image_b64"];
-                attached++;
-            }
-        }
-        [pathsCopy release];
-
-        if (attached > 0) {
-            NSString *promptText = ([transcriptCopy length] > 0)
-                ? [NSString stringWithFormat:@"Analyze the captured photo(s) for user request: \"%@\". Tell the user clearly what you see.", transcriptCopy]
-                : @"Analyze the captured photo(s) and tell the user clearly what you see.";
-            [payload setObject:promptText forKey:@"text"];
-        }
-
-        NSDictionary *finalPayload = (attached > 0) ? [payload retain] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!finalPayload) {
-                if (blockSelf->_statusSubtitleLabel) {
-                    blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
+            NSUInteger attached = 0;
+            NSString *frontPath = [[pathsCopy objectForKey:@"front"] retain];
+            if ([frontPath isKindOfClass:[NSString class]]) {
+                NSData *d = [NSData dataWithContentsOfFile:frontPath];
+                NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
+                if (b64 && [b64 length] > 0) {
+                    [payload setObject:b64 forKey:@"front_image_b64"];
+                    attached++;
                 }
-                [blockSelf playSoundNamed:@"tink"];
-                [blockSelf scheduleWakeListenerRestart:0.8];
-            } else {
-                BOOL sent = NO;
-                if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
-                    sent = [retainedClient sendJSON:finalPayload];
+            }
+            [frontPath release];
+            NSString *backPath = [[pathsCopy objectForKey:@"back"] retain];
+            if ([backPath isKindOfClass:[NSString class]]) {
+                NSData *d = [NSData dataWithContentsOfFile:backPath];
+                NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
+                if (b64 && [b64 length] > 0) {
+                    [payload setObject:b64 forKey:@"back_image_b64"];
+                    attached++;
                 }
-                if (!sent) {
+            }
+            [backPath release];
+            [pathsCopy release];
+
+            if (attached > 0) {
+                NSString *promptText = ([transcriptCopy length] > 0)
+                    ? [NSString stringWithFormat:@"Analyze the captured photo(s) for user request: \"%@\". Tell the user clearly what you see.", transcriptCopy]
+                    : @"Analyze the captured photo(s) and tell the user clearly what you see.";
+                [payload setObject:promptText forKey:@"text"];
+            }
+
+            NSDictionary *finalPayload = (attached > 0) ? [payload retain] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!finalPayload) {
                     if (blockSelf->_statusSubtitleLabel) {
-                        blockSelf->_statusSubtitleLabel.text = @"Vision inspection send failed";
+                        blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
                     }
                     [blockSelf playSoundNamed:@"tink"];
                     [blockSelf scheduleWakeListenerRestart:0.8];
+                } else {
+                    BOOL sent = NO;
+                    if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                        sent = [retainedClient sendJSON:finalPayload];
+                    }
+                    if (!sent) {
+                        if (blockSelf->_statusSubtitleLabel) {
+                            blockSelf->_statusSubtitleLabel.text = @"Vision inspection send failed";
+                        }
+                        [blockSelf playSoundNamed:@"tink"];
+                        [blockSelf scheduleWakeListenerRestart:0.8];
+                    }
+                    [finalPayload release];
                 }
-                [finalPayload release];
-            }
-            [retainedClient release];
-            [transcriptCopy release];
-            [blockSelf release];
-        });
+                [retainedClient release];
+                [transcriptCopy release];
+                [blockSelf release];
+            });
+        }
     });
 }
 
