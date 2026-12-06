@@ -4949,14 +4949,14 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         NSLog(@"[Action] Captured %@ photo (%lu bytes): %@", firstCopy, (unsigned long)imgSize, savedFirst);
 
         if (captureBoth) {
-            NSString *firstPathCopy = [imgPath copy];
+            NSString *firstPathCopy = [(savedFirst ? savedFirst : imgPath) copy];
             [blockSelf takeSnapshot:@"front" completion:^(NSString *frontPath, NSUInteger frontSize, NSError *frontErr) {
                 NSMutableDictionary *paths = [NSMutableDictionary dictionaryWithObject:firstPathCopy forKey:@"back"];
                 [firstPathCopy release];
                 if (!frontErr && frontPath && frontSize > 0) {
                     NSString *savedFront = [blockSelf persistCapturedPhotoFromPath:frontPath camera:@"front"];
                     NSLog(@"[Action] Captured front photo (%lu bytes): %@", (unsigned long)frontSize, savedFront);
-                    [paths setObject:frontPath forKey:@"front"];
+                    [paths setObject:(savedFront ? savedFront : frontPath) forKey:@"front"];
                 }
                 if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
                     [blockSelf dispatchCapturedImagesForInspection:paths
@@ -4973,7 +4973,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         }
 
         if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
-            NSDictionary *paths = @{ firstCopy: imgPath };
+            NSDictionary *paths = @{ firstCopy: (savedFirst ? savedFirst : imgPath) };
             [blockSelf dispatchCapturedImagesForInspection:paths
                                         originalTranscript:transcriptCopy
                                                 sessionGen:targetGen
