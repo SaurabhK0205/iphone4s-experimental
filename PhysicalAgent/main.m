@@ -3657,12 +3657,22 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [self stopWakeListener];
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
+    NSError *sessionErr = nil;
+    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayAndRecord error:&sessionErr];
     UInt32 defaultToSpeaker = 1;
-    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
+    OSStatus spkStatus = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
     UInt32 mixWithOthers = 1;
     AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(mixWithOthers), &mixWithOthers);
-    [session setActive:YES error:nil];
+    if (!catOk || spkStatus != kAudioSessionNoError) {
+        NSLog(@"[TTS] PlayAndRecord/speaker setup failed (catOk=%d spk=%d err=%@); falling back to Playback",
+              catOk, (int)spkStatus, sessionErr);
+        sessionErr = nil;
+        [session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr];
+    }
+    NSError *actErr = nil;
+    if (![session setActive:YES error:&actErr]) {
+        NSLog(@"[TTS] AudioSession setActive failed: %@", actErr);
+    }
 
     NSError *audioErr = nil;
     NSURL *url = [NSURL fileURLWithPath:path];
