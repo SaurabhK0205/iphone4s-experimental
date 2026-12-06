@@ -4,7 +4,7 @@
  * stack-specific review guidance, and free-tier provider failover.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 
 export function stripThinkBlocks(text) {
   if (typeof text !== 'string') return '';
@@ -81,7 +81,7 @@ export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
   try {
     const eventName = process.env.GITHUB_EVENT_NAME || 'pull_request';
     if (eventName !== 'pull_request_target') {
-      const out = execSync(`git diff --name-only ${baseRef}...HEAD`, {
+      const out = execFileSync('git', ['diff', '--name-only', `${baseRef}...HEAD`], {
         encoding: 'utf-8',
         maxBuffer: 2 * 1024 * 1024,
       });
@@ -111,9 +111,9 @@ export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDif
 
   if (eventName !== 'pull_request_target') {
     try {
-      execSync(`git fetch origin ${baseRef}:${baseRef} --depth=100`, { stdio: 'inherit' });
+      execFileSync('git', ['fetch', 'origin', `${baseRef}:${baseRef}`, '--depth=100'], { stdio: 'inherit' });
       for (const ctxLines of [20, 10, 3]) {
-        const candidate = execSync(`git diff -U${ctxLines} ${baseRef}...HEAD`, {
+        const candidate = execFileSync('git', ['diff', `-U${ctxLines}`, `${baseRef}...HEAD`], {
           encoding: 'utf-8',
           maxBuffer: 10 * 1024 * 1024,
         });
