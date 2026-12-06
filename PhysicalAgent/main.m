@@ -4842,6 +4842,24 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     return tmpPath;
 }
 
+static NSData *BoundedVisionJPEGData(NSData *rawData) {
+    if (!rawData || [rawData length] == 0) return nil;
+    if ([rawData length] <= 512 * 1024) return rawData;
+    UIImage *img = [UIImage imageWithData:rawData];
+    if (!img) return nil;
+    CGSize sz = img.size;
+    CGFloat maxDim = 640.0f;
+    CGFloat scale = (sz.width > maxDim || sz.height > maxDim)
+        ? MIN(maxDim / MAX(1.0f, sz.width), maxDim / MAX(1.0f, sz.height))
+        : 1.0f;
+    CGSize target = CGSizeMake(floorf(sz.width * scale), floorf(sz.height * scale));
+    UIGraphicsBeginImageContextWithOptions(target, YES, 1.0f);
+    [img drawInRect:CGRectMake(0, 0, target.width, target.height)];
+    UIImage *scaled = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return scaled ? UIImageJPEGRepresentation(scaled, 0.68f) : nil;
+}
+
 - (void)dispatchCapturedImagesForInspection:(NSDictionary *)camPaths
                          originalTranscript:(NSString *)origTranscript
                                  sessionGen:(NSUInteger)targetGen
@@ -4864,7 +4882,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             NSUInteger attached = 0;
             NSString *frontPath = [[pathsCopy objectForKey:@"front"] retain];
             if ([frontPath isKindOfClass:[NSString class]]) {
-                NSData *d = [NSData dataWithContentsOfFile:frontPath];
+                NSData *d = BoundedVisionJPEGData([NSData dataWithContentsOfFile:frontPath]);
                 NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
                 if (b64 && [b64 length] > 0) {
                     [payload setObject:b64 forKey:@"front_image_b64"];
@@ -4874,7 +4892,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             [frontPath release];
             NSString *backPath = [[pathsCopy objectForKey:@"back"] retain];
             if ([backPath isKindOfClass:[NSString class]]) {
-                NSData *d = [NSData dataWithContentsOfFile:backPath];
+                NSData *d = BoundedVisionJPEGData([NSData dataWithContentsOfFile:backPath]);
                 NSString *b64 = (d && [d length] > 0) ? [retainedClient base64EncodeData:d] : nil;
                 if (b64 && [b64 length] > 0) {
                     [payload setObject:b64 forKey:@"back_image_b64"];

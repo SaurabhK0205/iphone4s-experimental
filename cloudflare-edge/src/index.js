@@ -1455,7 +1455,7 @@ export class TarsSession extends DurableObject {
           action: result.action,
           provider: result.provider,
           personality: nextPersonality,
-          ...(personalitySaveError ? { personality_save_error: true } : {}),
+          ...(personalitySaveError && !isVisionFollowup ? { personality_save_error: true } : {}),
           mood: freshMood,
           preferences: nextPreferences,
           memories_count: nextMemoriesCount,
