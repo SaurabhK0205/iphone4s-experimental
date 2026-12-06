@@ -3658,14 +3658,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *sessionErr = nil;
-    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayAndRecord error:&sessionErr];
-    UInt32 defaultToSpeaker = 1;
-    OSStatus spkStatus = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
-    UInt32 mixWithOthers = 1;
-    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(mixWithOthers), &mixWithOthers);
-    if (!catOk || spkStatus != kAudioSessionNoError) {
-        NSLog(@"[TTS] PlayAndRecord/speaker setup failed (catOk=%d spk=%d err=%@); falling back to Playback",
-              catOk, (int)spkStatus, sessionErr);
+    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                          withOptions:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionMixWithOthers)
+                                error:&sessionErr];
+    if (!catOk) {
+        NSLog(@"[TTS] PlayAndRecord setup failed (err=%@); falling back to Playback", sessionErr);
         sessionErr = nil;
         if (![session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr]) {
             NSLog(@"[TTS] Playback fallback failed: %@", sessionErr);
@@ -3676,6 +3673,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSError *actErr = nil;
     if (![session setActive:YES error:&actErr]) {
         NSLog(@"[TTS] AudioSession setActive failed: %@", actErr);
+        [self scheduleWakeListenerRestart:0.8];
+        return NO;
     }
 
     NSError *audioErr = nil;
