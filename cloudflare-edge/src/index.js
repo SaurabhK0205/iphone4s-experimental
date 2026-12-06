@@ -787,7 +787,7 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
       if (!resp.ok) {
         lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
         if (resp.status === 429) {
-          throw lastErr;
+          break;
         }
         continue;
       }
@@ -1283,6 +1283,7 @@ export class TarsSession extends DurableObject {
     };
 
     if (msgType === "turn") {
+      const turnStartMs = Date.now();
       const runTurn = async () => {
         try {
           const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
@@ -1302,7 +1303,6 @@ export class TarsSession extends DurableObject {
             return;
           }
 
-          const turnStartMs = Date.now();
           let sttMs = 0;
           if (!transcript && audioB64) {
             const sttStartMs = Date.now();
