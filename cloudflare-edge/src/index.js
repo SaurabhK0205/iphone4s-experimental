@@ -180,7 +180,7 @@ function buildSystemPrompt(personality, context = {}) {
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, front and rear cameras, an LED torch, and haptics.\n` +
-    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "capture a photo of this object"), ALWAYS set "inspect_after_capture": true and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your humor, honesty, sarcasm, curiosity, mischief, sociability, patience, or irritability setting, set "set_personality" with the requested trait key(s) and 0..100 integer value.\n` +
+    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "what is this", "capture a photo of this object"), ALWAYS set BOTH "capture_camera" (choose "back" unless they specified front/selfie or both) AND "inspect_after_capture": true, and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your humor, honesty, sarcasm, curiosity, mischief, sociability, patience, or irritability setting, set "set_personality" with the requested trait key(s) and 0..100 integer value.\n` +
     `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
@@ -1389,12 +1389,12 @@ export class TarsSession extends DurableObject {
         const freshStats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
         if (!isVisionFollowup) {
           freshStats.total_turns = (freshStats.total_turns || 0) + 1;
+          freshStats.last_interaction_at = postMs;
+          freshStats.ignore_streak = 0;
+          freshMood.boredom = 0;
+          freshMood.warmth = clampTraitFloat(freshMood.warmth + 4, freshMood.warmth);
+          freshMood.updated_at = postMs;
         }
-        freshStats.last_interaction_at = postMs;
-        freshStats.ignore_streak = 0;
-        freshMood.boredom = 0;
-        freshMood.warmth = clampTraitFloat(freshMood.warmth + 4, freshMood.warmth);
-        freshMood.updated_at = postMs;
 
         let nextPersonality = personality;
         let nextPreferences = preferences;
@@ -1433,13 +1433,15 @@ export class TarsSession extends DurableObject {
           }
           if (Array.isArray(saved?.memories)) nextMemoriesCount = saved.memories.length;
         }
-        try {
-          await Promise.all([
-            this.ctx.storage.put("mood", freshMood),
-            this.ctx.storage.put("interaction_stats", freshStats),
-          ]);
-        } catch {
-          // Non-fatal DO storage commit error; action still delivers response
+        if (!isVisionFollowup) {
+          try {
+            await Promise.all([
+              this.ctx.storage.put("mood", freshMood),
+              this.ctx.storage.put("interaction_stats", freshStats),
+            ]);
+          } catch {
+            // Non-fatal DO storage commit error; action still delivers response
+          }
         }
 
         const skipInitialCaptureTts = Boolean(result.action.capture_camera && result.action.inspect_after_capture);

@@ -4895,6 +4895,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                     blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
                 }
                 [blockSelf playSoundNamed:@"tink"];
+                [blockSelf scheduleWakeListenerRestart:0.8];
             } else {
                 BOOL sent = NO;
                 if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
@@ -4905,6 +4906,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                         blockSelf->_statusSubtitleLabel.text = @"Vision inspection send failed";
                     }
                     [blockSelf playSoundNamed:@"tink"];
+                    [blockSelf scheduleWakeListenerRestart:0.8];
                 }
                 [finalPayload release];
             }
@@ -4933,6 +4935,9 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                 blockSelf->_statusSubtitleLabel.text = @"Camera capture failed";
             }
             [blockSelf playSoundNamed:@"tink"];
+            if (inspect) {
+                [blockSelf scheduleWakeListenerRestart:0.8];
+            }
             [targetClient release];
             [firstCopy release];
             [transcriptCopy release];
