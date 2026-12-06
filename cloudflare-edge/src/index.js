@@ -968,6 +968,7 @@ export class TarsSession extends DurableObject {
           type: "welcome",
           personality,
           mood,
+          preferences,
           interaction_stats: { ...stats, absence_seconds: absenceSeconds },
           memories_count: memories.length,
           preferences_count: Object.keys(preferences).length,
@@ -1108,6 +1109,30 @@ export class TarsSession extends DurableObject {
     if (msgType === "set_personality") {
       const personality = await savePersonality(this.env, msg);
       ws.send(JSON.stringify({ type: "personality_updated", personality }));
+      return;
+    }
+
+    if (msgType === "set_voice") {
+      const rawSpeaker = typeof msg.speaker === "string" ? msg.speaker.trim().toLowerCase() : "";
+      const allowedSpeakers = new Set(["draco", "hyperion", "troy", "daniel", "angus", "orion"]);
+      if (!allowedSpeakers.has(rawSpeaker)) {
+        ws.send(JSON.stringify({ type: "error", error: "invalid_voice_speaker" }));
+        return;
+      }
+      const updated = await this.ctx.blockConcurrencyWhile(async () =>
+        saveIdentityUpdates(this.env, {
+          set_preference: { key: "voice_speaker", value: rawSpeaker },
+        })
+      );
+      const mood = decayMood(await this.ctx.storage.get("mood"), updated.personality, Date.now());
+      ws.send(
+        JSON.stringify({
+          type: "identity_state",
+          personality: updated.personality,
+          mood,
+          preferences: updated.preferences,
+        })
+      );
       return;
     }
 
