@@ -4467,8 +4467,16 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -96.0f;
     NSTimeInterval now = CACurrentMediaTime();
 
-    float onsetDB = fmaxf(-38.0f, _wakeNoiseFloorDB + 10.0f);
-    float holdDB = fmaxf(-43.0f, _wakeNoiseFloorDB + 6.0f);
+    float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
+    if (!_wakeSpeechActive && _wakeRingFilled <= (NSUInteger)(kWakeBufSamples * 3)) {
+        _wakeNoiseFloorDB = (_wakeRingFilled <= count)
+            ? clampedFloorSample
+            : ((_wakeNoiseFloorDB * 0.5f) + (clampedFloorSample * 0.5f));
+        return;
+    }
+
+    float onsetDB = fmaxf(-36.0f, _wakeNoiseFloorDB + 10.0f);
+    float holdDB = fmaxf(-42.0f, _wakeNoiseFloorDB + 6.0f);
 
     if (!_wakeSpeechActive) {
         if (dbfs >= onsetDB) {
@@ -4480,8 +4488,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS, floor %.1f dBFS)", dbfs, _wakeNoiseFloorDB);
             [self setWakeListeningVisualState:YES levelDB:dbfs];
         } else {
-            float clampedSample = fmaxf(-60.0f, fminf(-34.0f, dbfs));
-            _wakeNoiseFloorDB = (_wakeNoiseFloorDB * 0.92f) + (clampedSample * 0.08f);
+            _wakeNoiseFloorDB = (_wakeNoiseFloorDB * 0.92f) + (clampedFloorSample * 0.08f);
         }
         return;
     }
