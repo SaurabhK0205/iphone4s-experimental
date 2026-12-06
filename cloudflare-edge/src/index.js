@@ -180,7 +180,7 @@ function buildSystemPrompt(personality, context = {}) {
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, front and rear cameras, an LED torch, and haptics.\n` +
-    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". If they also ask you to look at, identify, or describe what is in front of the camera, set "inspect_after_capture": true (otherwise false). When they ask to adjust your humor, honesty, sarcasm, curiosity, mischief, sociability, patience, or irritability setting, set "set_personality" with the requested trait key(s) and 0..100 integer value.\n` +
+    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "capture a photo of this object"), ALWAYS set "inspect_after_capture": true and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your humor, honesty, sarcasm, curiosity, mischief, sociability, patience, or irritability setting, set "set_personality" with the requested trait key(s) and 0..100 integer value.\n` +
     `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
@@ -249,7 +249,7 @@ function normalizeTarsAction(rawText) {
   const haptic = parsed.haptic === "pulse" || parsed.haptic === "double" ? parsed.haptic : null;
   const rawCam = typeof parsed.capture_camera === "string" ? parsed.capture_camera.trim().toLowerCase() : "";
   const captureCamera = rawCam === "front" || rawCam === "back" || rawCam === "both" ? rawCam : null;
-  const inspectAfterCapture = captureCamera !== null && Boolean(parsed.inspect_after_capture);
+  const inspectAfterCapture = captureCamera !== null && parsed.inspect_after_capture === true;
 
   const action = { speech, expression, look_at: lookAt, torch, haptic };
   if (captureCamera) {
@@ -261,7 +261,7 @@ function normalizeTarsAction(rawText) {
     const persUpdates = {};
     for (const key of PERSONALITY_KEYS) {
       if (Object.prototype.hasOwnProperty.call(parsed.set_personality, key)) {
-        const rawNum = Number(parsed.set_personality[key]);
+        const rawNum = typeof parsed.set_personality[key] === "number" ? parsed.set_personality[key] : NaN;
         if (Number.isFinite(rawNum)) {
           persUpdates[key] = clampPercent(rawNum, DEFAULT_PERSONALITY[key]);
         }
@@ -1288,6 +1288,7 @@ export class TarsSession extends DurableObject {
           const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
           const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
           const wakeCheck = msg.wake_check === true;
+          const isVisionFollowup = msg.is_vision_followup === true;
 
           if (audioB64.length > MAX_AUDIO_B64_CHARS) {
             safeSend({ type: "error", error: "audio_too_large" });
@@ -1360,18 +1361,21 @@ export class TarsSession extends DurableObject {
         }
 
         if (!result) {
-          ws.send(
-            JSON.stringify({
-              type: "error",
-              error: "all_tiers_failed",
-              details: errors,
-            })
-          );
+          safeSend({
+            type: "error",
+            error: "all_tiers_failed",
+            details: errors,
+          });
           return;
         }
 
+        if (isVisionFollowup) {
+          delete result.action.capture_camera;
+          delete result.action.inspect_after_capture;
+        }
+
         const currentEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-        if (currentEpoch === startEpoch) {
+        if (currentEpoch === startEpoch && !isVisionFollowup) {
           const nextHistory = [
             ...history,
             { role: "user", content: transcript },
@@ -1383,7 +1387,9 @@ export class TarsSession extends DurableObject {
         const postMs = Date.now();
         const freshMood = decayMood(await this.ctx.storage.get("mood"), personality, postMs);
         const freshStats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
-        freshStats.total_turns = (freshStats.total_turns || 0) + 1;
+        if (!isVisionFollowup) {
+          freshStats.total_turns = (freshStats.total_turns || 0) + 1;
+        }
         freshStats.last_interaction_at = postMs;
         freshStats.ignore_streak = 0;
         freshMood.boredom = 0;
@@ -1393,18 +1399,12 @@ export class TarsSession extends DurableObject {
         let nextPersonality = personality;
         let nextPreferences = preferences;
         let nextMemoriesCount = memories.length;
-        if (result.action.set_personality) {
-          const updatedPers = await this.ctx.blockConcurrencyWhile(async () => {
-            try {
-              return await savePersonality(this.env, result.action.set_personality, sessionId);
-            } catch {
-              return null;
-            }
-          });
-          if (updatedPers) nextPersonality = updatedPers;
-        }
+        let personalitySaveError = false;
         const identityUpdatePayload = {};
-        if (freshStats.total_turns % 5 === 0) {
+        if (result.action.set_personality) {
+          identityUpdatePayload.personality = result.action.set_personality;
+        }
+        if (!isVisionFollowup && freshStats.total_turns % 5 === 0) {
           identityUpdatePayload.personality_deltas = { familiarity_percent: 1 };
         }
         if (result.action.remember) {
@@ -1423,6 +1423,10 @@ export class TarsSession extends DurableObject {
             }
           });
           if (saved?.personality) nextPersonality = saved.personality;
+          else if (result.action.set_personality) {
+            personalitySaveError = true;
+            result.action.speech = `${result.action.speech} (Note: failed to save personality setting.)`;
+          }
           if (saved?.preferences) nextPreferences = saved.preferences;
           if (Array.isArray(saved?.memories)) nextMemoriesCount = saved.memories.length;
         }
@@ -1431,7 +1435,8 @@ export class TarsSession extends DurableObject {
           this.ctx.storage.put("interaction_stats", freshStats),
         ]);
 
-        const tts = msg.include_tts !== false
+        const skipInitialCaptureTts = Boolean(result.action.capture_camera && result.action.inspect_after_capture);
+        const tts = (msg.include_tts !== false && !skipInitialCaptureTts)
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
 
@@ -1441,6 +1446,7 @@ export class TarsSession extends DurableObject {
           action: result.action,
           provider: result.provider,
           personality: nextPersonality,
+          ...(personalitySaveError ? { personality_save_error: true } : {}),
           mood: freshMood,
           preferences: nextPreferences,
           memories_count: nextMemoriesCount,

@@ -220,6 +220,21 @@ test("normalizeTarsAction validates capture_camera, inspect_after_capture, and s
   assert.equal(act.inspect_after_capture, true);
   assert.deepEqual(act.set_personality, { humor_percent: 50, sarcasm_percent: 100 });
 
+  const both = edge.normalizeTarsAction(JSON.stringify({
+    speech: "Capturing both cameras.",
+    capture_camera: "both",
+    inspect_after_capture: "false",
+    set_personality: {
+      humor_percent: null,
+      honesty_percent: false,
+      sarcasm_percent: "50",
+      curiosity_percent: 80,
+    },
+  }));
+  assert.equal(both.capture_camera, "both");
+  assert.equal(both.inspect_after_capture, false);
+  assert.deepEqual(both.set_personality, { curiosity_percent: 80 });
+
   const invalid = edge.normalizeTarsAction(JSON.stringify({
     speech: "All clear.",
     capture_camera: "invalid_cam",
