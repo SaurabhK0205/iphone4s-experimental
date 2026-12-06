@@ -171,7 +171,7 @@ function buildSystemPrompt(personality, context = {}) {
     `Personality and Behavioral Rules:\n` +
     `1. Tone: Deadpan, dry, concise, witty when humor/sarcasm are high, brutally candid when honesty is high. Never artificially agreeable.\n` +
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
-    `3. Spoken Brevity: Keep the 'speech' field concise (1 to 3 short sentences) because it will be spoken out loud.\n` +
+    `3. Spoken Brevity: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, an LED torch, and haptics.\n` +
     `5. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
@@ -248,14 +248,123 @@ function uint8ArrayToBase64(bytes) {
   return btoa(binary);
 }
 
-async function synthesizeSpeechB64(env, text) {
-  if (!env.AI || typeof text !== "string" || !text.trim() || text.length > 400) {
+function splitSpeechChunks(text, maxLen = 200) {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+
+  const sentences = clean.match(/[^.!?]+[.!?]*\s*/g) || [clean];
+  const chunks = [];
+  let current = "";
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    if (sentence.length > maxLen) {
+      if (current) {
+        chunks.push(current.trim());
+        current = "";
+      }
+      for (let i = 0; i < sentence.length; i += maxLen) {
+        chunks.push(sentence.slice(i, i + maxLen).trim());
+      }
+      continue;
+    }
+    const candidate = current ? `${current} ${sentence}` : sentence;
+    if (candidate.length <= maxLen) {
+      current = candidate;
+    } else {
+      chunks.push(current.trim());
+      current = sentence;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks;
+}
+
+function concatWavBuffers(wavBuffers) {
+  if (!Array.isArray(wavBuffers) || wavBuffers.length === 0) return null;
+  if (wavBuffers.length === 1) return wavBuffers[0];
+  const first = wavBuffers[0];
+  if (first.length <= 44) return null;
+
+  const pcmParts = [first.subarray(44)];
+  let totalPcmLen = first.length - 44;
+  for (let i = 1; i < wavBuffers.length; i++) {
+    const buf = wavBuffers[i];
+    if (buf.length <= 44) continue;
+    const pcm = buf.subarray(44);
+    pcmParts.push(pcm);
+    totalPcmLen += pcm.length;
+  }
+
+  const out = new Uint8Array(44 + totalPcmLen);
+  out.set(first.subarray(0, 44), 0);
+  const view = new DataView(out.buffer);
+  view.setUint32(4, 36 + totalPcmLen, true);
+  view.setUint32(40, totalPcmLen, true);
+  let offset = 44;
+  for (const part of pcmParts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+let groqOrpheusBlockedUntil = 0;
+
+async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
+  if (!env.GROQ_API_KEY || Date.now() < groqOrpheusBlockedUntil) return null;
+  const chunks = splitSpeechChunks(text, 200);
+  if (chunks.length === 0 || chunks.length > 3) return null;
+  try {
+    const wavParts = [];
+    let totalBytes = 0;
+    for (const chunk of chunks) {
+      const resp = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GROQ_API_KEY}`,
+          "Content-Type": "application/json",
+          "User-Agent": "TARS-PhysicalAgent/1.0",
+        },
+        body: JSON.stringify({
+          model: "canopylabs/orpheus-v1-english",
+          voice,
+          input: chunk,
+          response_format: "wav",
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) {
+        if (resp.status === 400 || resp.status === 403) {
+          groqOrpheusBlockedUntil = Date.now() + 10 * 60 * 1000;
+        }
+        return null;
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes.length === 0) return null;
+      totalBytes += bytes.length;
+      if (totalBytes > 550 * 1024) return null;
+      wavParts.push(bytes);
+    }
+    const combined = concatWavBuffers(wavParts);
+    if (!combined || combined.length === 0 || combined.length > 550 * 1024) return null;
+    const b64 = uint8ArrayToBase64(combined);
+    if (b64.length > 768 * 1024) return null;
+    return { audio_b64: b64, format: "wav", provider: "groq-orpheus" };
+  } catch {
     return null;
   }
+}
+
+async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
+  if (!env.AI) return null;
   try {
-    const res = await env.AI.run("@cf/deepgram/aura-1", {
-      text: text.trim(),
-      speaker: "orion",
+    const res = await env.AI.run(model, {
+      text,
+      speaker,
+      encoding: "mp3",
+      bit_rate: 48000,
     });
     if (!res) return null;
     let bytes = null;
@@ -267,15 +376,36 @@ async function synthesizeSpeechB64(env, text) {
       const buf = await new Response(res).arrayBuffer();
       bytes = new Uint8Array(buf);
     } else if (res.audio && typeof res.audio === "string") {
-      return res.audio;
+      return res.audio.length <= 768 * 1024
+        ? { audio_b64: res.audio, format: "mp3", provider: model }
+        : null;
     }
     if (!bytes || bytes.length === 0 || bytes.length > 384 * 1024) {
       return null;
     }
-    return uint8ArrayToBase64(bytes);
+    const b64 = uint8ArrayToBase64(bytes);
+    if (b64.length > 768 * 1024) return null;
+    return { audio_b64: b64, format: "mp3", provider: model };
   } catch {
     return null;
   }
+}
+
+async function synthesizeSpeechB64(env, text, speaker = "draco") {
+  if (typeof text !== "string" || !text.trim() || text.length > 500) {
+    return null;
+  }
+  const clean = text.trim();
+  const groqVoice = speaker === "daniel" ? "daniel" : "troy";
+  const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);
+  if (orpheus) return orpheus;
+
+  const aura2Speaker = (speaker === "hyperion" || speaker === "draco") ? speaker : "draco";
+  const aura2 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", aura2Speaker);
+  if (aura2) return aura2;
+
+  const aura1Speaker = speaker === "angus" ? "angus" : "orion";
+  return synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", aura1Speaker);
 }
 
 function base64ToUint8Array(b64) {
@@ -337,17 +467,42 @@ async function transcribeWithGroq(audioBytes, apiKey) {
   return data.text.trim();
 }
 
-async function transcribeWithCloudflareAI(audioBytes, aiBinding) {
+async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
   if (!aiBinding) {
     throw new Error("Workers AI binding unavailable");
   }
-  const res = await aiBinding.run("@cf/openai/whisper", {
-    audio: Array.from(audioBytes),
-  });
+  const payload = model === "@cf/openai/whisper-large-v3-turbo"
+    ? { audio: uint8ArrayToBase64(audioBytes) }
+    : { audio: Array.from(audioBytes) };
+  const res = await aiBinding.run(model, payload);
   if (!res || typeof res.text !== "string") {
-    throw new Error("Malformed Cloudflare Whisper response");
+    throw new Error(`Malformed ${model} response`);
   }
   return res.text.trim();
+}
+
+async function transcribeAudioCascade(audioBytes, env) {
+  const stages = [];
+  if (env.GROQ_API_KEY) {
+    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY));
+  }
+  if (env.AI) {
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo"));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper"));
+  }
+  let lastErr = null;
+  for (const runStage of stages) {
+    try {
+      const text = await runStage();
+      if (typeof text === "string" && text.trim()) {
+        return text.trim();
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return "";
 }
 
 function buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64) {
@@ -455,9 +610,83 @@ async function thinkOpenRouter(env, systemPrompt, history, transcript, frontImag
   return { action: normalizeTarsAction(content), provider: "openrouter" };
 }
 
+async function thinkOpenAICompatible(url, apiKey, model, providerName, systemPrompt, history, transcript, frontImageB64, backImageB64, extraHeaders = {}) {
+  if (!apiKey) throw new Error(`${providerName} API key missing`);
+  const body = {
+    model,
+    messages: buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64),
+    temperature: 0.6,
+    max_tokens: 180,
+  };
+  const resp = await fetchWithBackoff(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    throw new Error(`${providerName} HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content) throw new Error(`Empty ${providerName} response`);
+  return { action: normalizeTarsAction(content), provider: providerName };
+}
+
+async function thinkZai(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
+  const hasVision = Boolean(frontImageB64 || backImageB64);
+  const model = hasVision ? "glm-4.6v-flash" : "glm-4.7-flash";
+  return thinkOpenAICompatible(
+    "https://api.z.ai/api/paas/v4/chat/completions",
+    env.ZAI_API_KEY,
+    model,
+    "zai",
+    systemPrompt,
+    history,
+    transcript,
+    frontImageB64,
+    backImageB64
+  );
+}
+
+async function thinkNvidiaNim(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
+  const hasVision = Boolean(frontImageB64 || backImageB64);
+  if (hasVision) throw new Error("NVIDIA NIM text-only tier");
+  return thinkOpenAICompatible(
+    "https://integrate.api.nvidia.com/v1/chat/completions",
+    env.NVIDIA_API_KEY,
+    "nvidia/llama-3.1-70b-instruct",
+    "nvidia_nim",
+    systemPrompt,
+    history,
+    transcript,
+    "",
+    ""
+  );
+}
+
+async function thinkSambaNova(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
+  const hasVision = Boolean(frontImageB64 || backImageB64);
+  if (hasVision) throw new Error("SambaNova text-only tier");
+  return thinkOpenAICompatible(
+    "https://api.sambanova.ai/v1/chat/completions",
+    env.SAMBANOVA_API_KEY,
+    "gpt-oss-120b",
+    "sambanova",
+    systemPrompt,
+    history,
+    transcript,
+    "",
+    ""
+  );
+}
+
 async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64, backImageB64) {
   if (!env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY missing");
-  const url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+  const models = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
   const contents = [];
   for (const item of history) {
     if (item && (item.role === "user" || item.role === "assistant") && typeof item.content === "string") {
@@ -476,29 +705,43 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
   }
   contents.push({ role: "user", parts: userParts });
 
-  const resp = await fetchWithBackoff(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": env.GEMINI_API_KEY,
-    },
-    body: JSON.stringify({
-      system_instruction: { parts: [{ text: systemPrompt }] },
-      contents,
-      generationConfig: {
-        temperature: 0.6,
-        maxOutputTokens: 320,
-        responseMimeType: "application/json",
-      },
-    }),
-  });
-  if (!resp.ok) {
-    throw new Error(`Gemini HTTP ${resp.status}`);
+  let lastErr = null;
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    try {
+      const resp = await fetchWithBackoff(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": env.GEMINI_API_KEY,
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: 0.6,
+            maxOutputTokens: 220,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (!resp.ok) {
+        lastErr = new Error(`Gemini ${model} HTTP ${resp.status}`);
+        continue;
+      }
+      const data = await resp.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const content = parts.map((p) => p?.text || "").join("");
+      if (!content) {
+        lastErr = new Error(`Empty Gemini ${model} response`);
+        continue;
+      }
+      return { action: normalizeTarsAction(content), provider: `gemini:${model}` };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
   }
-  const data = await resp.json();
-  const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!content) throw new Error("Empty Gemini response");
-  return { action: normalizeTarsAction(content), provider: "gemini" };
+  throw lastErr || new Error("All Gemini models failed");
 }
 
 async function loadPersonality(env) {
@@ -829,8 +1072,8 @@ export class TarsSession extends DurableObject {
             }
           }
           if (quipResult) {
-            const ttsB64 = msg.include_tts !== false
-              ? await synthesizeSpeechB64(this.env, quipResult.action.speech)
+            const tts = msg.include_tts !== false
+              ? await synthesizeSpeechB64(this.env, quipResult.action.speech, "draco")
               : null;
             ws.send(
               JSON.stringify({
@@ -840,8 +1083,9 @@ export class TarsSession extends DurableObject {
                 provider: quipResult.provider,
                 personality: updatedPersonality,
                 mood,
-                tts_audio_b64: ttsB64 || "",
-                tts_format: ttsB64 ? "mp3" : "",
+                tts_audio_b64: tts?.audio_b64 || "",
+                tts_format: tts?.format || "",
+                tts_provider: tts?.provider || "",
               })
             );
             return;
@@ -894,15 +1138,7 @@ export class TarsSession extends DurableObject {
 
         if (!transcript && audioB64) {
           const audioBytes = base64ToUint8Array(audioB64);
-          if (this.env.GROQ_API_KEY) {
-            try {
-              transcript = await transcribeWithGroq(audioBytes, this.env.GROQ_API_KEY);
-            } catch {
-              transcript = await transcribeWithCloudflareAI(audioBytes, this.env.AI);
-            }
-          } else {
-            transcript = await transcribeWithCloudflareAI(audioBytes, this.env.AI);
-          }
+          transcript = await transcribeAudioCascade(audioBytes, this.env);
         }
 
         if (!transcript) {
@@ -926,12 +1162,24 @@ export class TarsSession extends DurableObject {
         });
         const history = ((await this.ctx.storage.get("history")) || []).slice(-MAX_HISTORY_TURNS);
 
-        const tiers = [
-          () => thinkGroq(this.env, systemPrompt, history, transcript, frontB64, backB64),
-          () => thinkCloudflareAI(this.env, systemPrompt, history, transcript, frontB64, backB64),
-          () => thinkOpenRouter(this.env, systemPrompt, history, transcript, frontB64, backB64),
-          () => thinkGemini(this.env, systemPrompt, history, transcript, frontB64, backB64),
-        ];
+        const hasVision = Boolean(frontB64 || backB64);
+        const tiers = hasVision
+          ? [
+              () => thinkGemini(this.env, systemPrompt, history, transcript, frontB64, backB64),
+              () => thinkGroq(this.env, systemPrompt, history, transcript, frontB64, backB64),
+              () => thinkZai(this.env, systemPrompt, history, transcript, frontB64, backB64),
+              () => thinkOpenRouter(this.env, systemPrompt, history, transcript, frontB64, backB64),
+              () => thinkCloudflareAI(this.env, systemPrompt, history, transcript, frontB64, backB64),
+            ]
+          : [
+              () => thinkGroq(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkGemini(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkZai(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkNvidiaNim(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkSambaNova(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkOpenRouter(this.env, systemPrompt, history, transcript, "", ""),
+              () => thinkCloudflareAI(this.env, systemPrompt, history, transcript, "", ""),
+            ];
 
         let result = null;
         const errors = [];
@@ -996,8 +1244,8 @@ export class TarsSession extends DurableObject {
           this.ctx.storage.put("interaction_stats", freshStats),
         ]);
 
-        const ttsB64 = msg.include_tts !== false
-          ? await synthesizeSpeechB64(this.env, result.action.speech)
+        const tts = msg.include_tts !== false
+          ? await synthesizeSpeechB64(this.env, result.action.speech, preferences?.voice_speaker || "draco")
           : null;
 
         ws.send(
@@ -1008,8 +1256,9 @@ export class TarsSession extends DurableObject {
             provider: result.provider,
             personality: nextPersonality,
             mood: freshMood,
-            tts_audio_b64: ttsB64 || "",
-            tts_format: ttsB64 ? "mp3" : "",
+            tts_audio_b64: tts?.audio_b64 || "",
+            tts_format: tts?.format || "",
+            tts_provider: tts?.provider || "",
           })
         );
       } catch (err) {
@@ -1126,4 +1375,6 @@ export {
   selectRelevantMemories,
   buildSystemPrompt,
   normalizeTarsAction,
+  splitSpeechChunks,
+  synthesizeSpeechB64,
 };
