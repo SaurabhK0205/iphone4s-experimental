@@ -765,8 +765,9 @@ const DEFAULT_SESSION_ID = "iphone4s-primary";
 
 function normalizeSessionId(sessionId) {
   const raw = typeof sessionId === "string" ? sessionId.trim() : "";
-  const safe = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
-  return safe || DEFAULT_SESSION_ID;
+  if (!raw) return DEFAULT_SESSION_ID;
+  const encoded = encodeURIComponent(raw).replace(/:/g, "%3A");
+  return encoded.slice(0, 128) || DEFAULT_SESSION_ID;
 }
 
 function kvKeyForSession(sessionId, key) {
@@ -785,7 +786,7 @@ async function kvGetWithLegacyFallback(env, sessionId, key) {
 
 function buildAbsenceQuipPrompt({ absenceSeconds = 0, localHour = null, memories = [], preferences = {} }) {
   let timeHint = "today";
-  const h = Number(localHour);
+  const h = (localHour === null || localHour === undefined || localHour === "") ? NaN : Number(localHour);
   if (Number.isInteger(h) && h >= 0 && h <= 23) {
     if (h < 5) timeHint = "late at night";
     else if (h < 12) timeHint = "this morning";
@@ -944,7 +945,7 @@ export class TarsSession extends DurableObject {
   async getSessionId() {
     if (this._sessionId) return this._sessionId;
     const stored = await this.ctx.storage.get("session_id");
-    this._sessionId = normalizeSessionId(stored);
+    this._sessionId = normalizeSessionId(stored || this.ctx.id?.name);
     return this._sessionId;
   }
 
@@ -1057,6 +1058,7 @@ export class TarsSession extends DurableObject {
       const { personality } = await loadIdentityStore(this.env, sessionId);
       const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
       const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+      const absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
 
       const deltas = {};
       if (eventName === "shake") {
@@ -1114,7 +1116,6 @@ export class TarsSession extends DurableObject {
 
       if (msg.request_quip === true) {
         const eventIdentity = await loadIdentityStore(this.env, sessionId);
-        const absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
         const quipPrompts = {
           shake: `[Physical event: the user just shook you repeatedly (${stats.shake_count_total} total shakes, local annoyance ${Math.round(mood.annoyance)}/100). React with 1 crisp, annoyed or deadpan sentence.]`,
           obstruction: `[Physical event: the user covered your front camera again (${stats.obstruction_count_total} total obstructions) so you flipped to the rear camera. React in 1 short sarcastic sentence.]`,
@@ -1432,7 +1433,7 @@ export default {
     }
 
     if (url.pathname === "/personality") {
-      const sessionId = normalizeSessionId(url.searchParams.get("session"));
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       if (request.method === "GET") {
         const personality = await loadPersonality(env, sessionId);
         return jsonResponse({ status: "ok", session: sessionId, personality });
@@ -1452,7 +1453,7 @@ export default {
 
     if (url.pathname === "/identity") {
       // Protected by isAuthorized(request, env) check above
-      const sessionId = normalizeSessionId(url.searchParams.get("session"));
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       if (request.method === "GET") {
         const store = await loadIdentityStore(env, sessionId);
         return jsonResponse({
@@ -1475,7 +1476,7 @@ export default {
     }
 
     if (url.pathname === "/ws") {
-      const sessionId = normalizeSessionId(url.searchParams.get("session"));
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       const id = env.TARS_SESSION.idFromName(sessionId);
       const stub = env.TARS_SESSION.get(id);
       return stub.fetch(request);
