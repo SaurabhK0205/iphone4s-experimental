@@ -1245,6 +1245,14 @@ export class TarsSession extends DurableObject {
       return;
     }
 
+    const safeSend = (payload) => {
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // WebSocket closed before response could be delivered
+      }
+    };
+
     if (msgType === "turn") {
       const runTurn = async () => {
         try {
@@ -1256,11 +1264,11 @@ export class TarsSession extends DurableObject {
           const wakeCheck = msg.wake_check === true;
 
           if (audioB64.length > MAX_AUDIO_B64_CHARS) {
-            ws.send(JSON.stringify({ type: "error", error: "audio_too_large" }));
+            safeSend({ type: "error", error: "audio_too_large" });
             return;
           }
           if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
-            ws.send(JSON.stringify({ type: "error", error: "image_too_large" }));
+            safeSend({ type: "error", error: "image_too_large" });
             return;
           }
 
@@ -1270,12 +1278,12 @@ export class TarsSession extends DurableObject {
           }
 
           if (wakeCheck && !matchesTarsWakePhrase(transcript)) {
-            ws.send(JSON.stringify({ type: "wake_ignored", transcript: transcript || "" }));
+            safeSend({ type: "wake_ignored", transcript: transcript || "" });
             return;
           }
 
           if (!transcript) {
-            ws.send(JSON.stringify({ type: "error", error: "empty_transcript" }));
+            safeSend({ type: "error", error: "empty_transcript" });
             return;
           }
 
@@ -1391,29 +1399,25 @@ export class TarsSession extends DurableObject {
           ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
 
-        ws.send(
-          JSON.stringify({
-            type: "action",
-            transcript,
-            action: result.action,
-            provider: result.provider,
-            personality: nextPersonality,
-            mood: freshMood,
-            preferences: nextPreferences,
-            memories_count: nextMemoriesCount,
-            tts_audio_b64: tts?.audio_b64 || "",
-            tts_format: tts?.format || "",
-            tts_provider: tts?.provider || "",
-          })
-        );
+        safeSend({
+          type: "action",
+          transcript,
+          action: result.action,
+          provider: result.provider,
+          personality: nextPersonality,
+          mood: freshMood,
+          preferences: nextPreferences,
+          memories_count: nextMemoriesCount,
+          tts_audio_b64: tts?.audio_b64 || "",
+          tts_format: tts?.format || "",
+          tts_provider: tts?.provider || "",
+        });
       } catch (err) {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            error: "turn_failed",
-            message: err instanceof Error ? err.message : String(err),
-          })
-        );
+        safeSend({
+          type: "error",
+          error: "turn_failed",
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
       };
       const prev = this._turnQueue || Promise.resolve();

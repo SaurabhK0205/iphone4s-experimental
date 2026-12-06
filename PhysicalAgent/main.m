@@ -4395,8 +4395,8 @@ static void WakeAudioInputCallback(void *inUserData,
     if (![NSThread isMainThread]) return;
     @autoreleasepool {
         DeskCompanionViewController *vc = (DeskCompanionViewController *)inUserData;
-        if (!vc || !inBuffer || inBuffer->mAudioDataByteSize == 0) {
-            if (vc && [vc wakeListeningActive] && inAQ && inBuffer) {
+        if (!vc || vc != g_viewController || !inBuffer || inBuffer->mAudioDataByteSize == 0) {
+            if (vc && vc == g_viewController && [vc wakeListeningActive] && inAQ && inBuffer) {
                 AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
             }
             return;
@@ -4411,7 +4411,7 @@ static void WakeAudioInputCallback(void *inUserData,
     }
 }
 
-static NSData *BuildWAVFromRing(const int16_t *ring,
+static NSData *NewWAVFromRing(const int16_t *ring,
                                 NSUInteger ringCapacity,
                                 NSUInteger startPos,
                                 NSUInteger sampleCount) {
@@ -4426,7 +4426,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     uint16_t bitsPerSample = 16;
     uint32_t subchunk1Size = 16;
 
-    NSMutableData *wav = [NSMutableData dataWithCapacity:(44 + dataBytes)];
+    NSMutableData *wav = [[NSMutableData alloc] initWithCapacity:(44 + dataBytes)];
     [wav appendBytes:"RIFF" length:4];
     [wav appendBytes:&riffChunkSize length:4];
     [wav appendBytes:"WAVE" length:4];
@@ -4506,18 +4506,19 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     if (silenceElapsed || reachedMax) {
         NSUInteger captureSamples = MIN(_wakeSpeechSampleCount, _wakeRingFilled);
         captureSamples = MIN(captureSamples, (NSUInteger)kWakeRingSamples);
-        NSData *wavData = BuildWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
+        NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
         _wakeSpeechActive = NO;
         _wakeSpeechSampleCount = 0;
 
         if (wavData && [wavData length] > 44) {
             _wakeUtteranceInFlight = YES;
             NSUInteger capturedGen = _wakeGen;
-            NSData *wavToDispatch = [wavData retain];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self handleCapturedWakeWAVData:wavToDispatch generation:capturedGen];
-                [wavToDispatch release];
+                [self handleCapturedWakeWAVData:wavData generation:capturedGen];
+                [wavData release];
             });
+        } else if (wavData) {
+            [wavData release];
         }
     } else {
         [self updateWakeWaveformLevel:dbfs];
