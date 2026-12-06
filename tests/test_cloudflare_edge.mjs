@@ -146,3 +146,25 @@ test("splitSpeechChunks splits long text at sentence boundaries within 200 chars
     assert.ok(c.length <= 200);
   }
 });
+
+test("kvKeyForSession scopes keys without collisions", () => {
+  assert.equal(edge.kvKeyForSession("iphone4s-primary", "memories"), "iphone4s-primary:memories");
+  assert.notEqual(edge.kvKeyForSession("dev/2", "preferences"), edge.kvKeyForSession("dev_2", "preferences"));
+  assert.equal(edge.kvKeyForSession("", "personality"), "iphone4s-primary:personality");
+});
+
+test("buildAbsenceQuipPrompt includes time-of-day, handles null hour, and adds context hint", () => {
+  const prompt = edge.buildAbsenceQuipPrompt({
+    absenceSeconds: 420,
+    localHour: 9,
+    memories: [{ summary: "User likes cortado" }],
+    preferences: { voice_speaker: "draco" },
+  });
+  assert.match(prompt, /this morning/);
+  assert.match(prompt, /420s away/);
+  assert.match(prompt, /stored preference or memory/);
+
+  const noHour = edge.buildAbsenceQuipPrompt({ absenceSeconds: 60, localHour: null });
+  assert.match(noHour, /today/);
+  assert.doesNotMatch(noHour, /late at night/);
+});

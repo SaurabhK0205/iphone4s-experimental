@@ -761,10 +761,50 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
   throw lastErr || new Error("All Gemini models failed");
 }
 
-async function loadPersonality(env) {
+const DEFAULT_SESSION_ID = "iphone4s-primary";
+
+function normalizeSessionId(sessionId) {
+  const raw = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!raw) return DEFAULT_SESSION_ID;
+  const encoded = encodeURIComponent(raw).replace(/:/g, "%3A");
+  return encoded.slice(0, 128) || DEFAULT_SESSION_ID;
+}
+
+function kvKeyForSession(sessionId, key) {
+  return `${normalizeSessionId(sessionId)}:${key}`;
+}
+
+async function kvGetWithLegacyFallback(env, sessionId, key) {
+  if (!env?.TARS_STATE) return null;
+  const scoped = await env.TARS_STATE.get(kvKeyForSession(sessionId, key), "json");
+  if (scoped !== null && scoped !== undefined) return scoped;
+  if (normalizeSessionId(sessionId) === DEFAULT_SESSION_ID) {
+    return env.TARS_STATE.get(key, "json");
+  }
+  return null;
+}
+
+function buildAbsenceQuipPrompt({ absenceSeconds = 0, localHour = null, memories = [], preferences = {} }) {
+  let timeHint = "today";
+  const h = (localHour === null || localHour === undefined || localHour === "") ? NaN : Number(localHour);
+  if (Number.isInteger(h) && h >= 0 && h <= 23) {
+    if (h < 5) timeHint = "late at night";
+    else if (h < 12) timeHint = "this morning";
+    else if (h < 17) timeHint = "this afternoon";
+    else if (h < 22) timeHint = "this evening";
+    else timeHint = "tonight";
+  }
+  const hasContext = (Array.isArray(memories) && memories.length > 0) || Object.keys(preferences || {}).length > 0;
+  const contextHint = hasContext
+    ? "Optionally weave in one stored preference or memory if natural."
+    : "";
+  return `[Physical event: the user returned to their desk ${timeHint} after ${Math.max(0, Math.round(absenceSeconds))}s away. ${contextHint} Acknowledge it in 1 dry, non-generic sentence.]`;
+}
+
+async function loadPersonality(env, sessionId = DEFAULT_SESSION_ID) {
   if (!env.TARS_STATE) return { ...DEFAULT_PERSONALITY };
   try {
-    const stored = await env.TARS_STATE.get("personality", "json");
+    const stored = await kvGetWithLegacyFallback(env, sessionId, "personality");
     if (stored && typeof stored === "object") {
       return clampPersonalityObject(stored, DEFAULT_PERSONALITY);
     }
@@ -774,28 +814,28 @@ async function loadPersonality(env) {
   return { ...DEFAULT_PERSONALITY };
 }
 
-async function savePersonality(env, updates) {
-  const current = await loadPersonality(env);
+async function savePersonality(env, updates, sessionId = DEFAULT_SESSION_ID) {
+  const current = await loadPersonality(env, sessionId);
   const next = clampPersonalityObject(updates, current);
   if (env.TARS_STATE) {
-    await env.TARS_STATE.put("personality", JSON.stringify(next));
+    await env.TARS_STATE.put(kvKeyForSession(sessionId, "personality"), JSON.stringify(next));
   }
   return next;
 }
 
-async function loadIdentityStore(env) {
-  const personality = await loadPersonality(env);
+async function loadIdentityStore(env, sessionId = DEFAULT_SESSION_ID) {
+  const personality = await loadPersonality(env, sessionId);
   let memories = [];
   let preferences = {};
   if (env.TARS_STATE) {
     try {
-      const mem = await env.TARS_STATE.get("memories", "json");
+      const mem = await kvGetWithLegacyFallback(env, sessionId, "memories");
       if (Array.isArray(mem)) memories = mem.slice(-MAX_MEMORIES);
     } catch {
       // Fallback to empty memories
     }
     try {
-      const prefs = await env.TARS_STATE.get("preferences", "json");
+      const prefs = await kvGetWithLegacyFallback(env, sessionId, "preferences");
       if (prefs && typeof prefs === "object" && !Array.isArray(prefs)) {
         preferences = prefs;
       }
@@ -806,16 +846,16 @@ async function loadIdentityStore(env) {
   return { personality, memories, preferences };
 }
 
-async function loadPersonalityStrict(env) {
+async function loadPersonalityStrict(env, sessionId = DEFAULT_SESSION_ID) {
   if (!env.TARS_STATE) return { ...DEFAULT_PERSONALITY };
-  const stored = await env.TARS_STATE.get("personality", "json");
+  const stored = await kvGetWithLegacyFallback(env, sessionId, "personality");
   if (stored && typeof stored === "object") {
     return clampPersonalityObject(stored, DEFAULT_PERSONALITY);
   }
   return { ...DEFAULT_PERSONALITY };
 }
 
-async function saveIdentityUpdates(env, updates) {
+async function saveIdentityUpdates(env, updates, sessionId = DEFAULT_SESSION_ID) {
   // Validate all user-supplied strings up front before performing any KV writes
   let cleanMemory = null;
   if (typeof updates?.add_memory === "string" && updates.add_memory.trim()) {
@@ -825,7 +865,7 @@ async function saveIdentityUpdates(env, updates) {
   let cleanPrefKey = null;
   let cleanPrefVal = null;
   if (updates?.set_preference && typeof updates.set_preference === "object") {
-    const k = String(updates.set_preference.key || "").trim().slice(0, 48);
+    const k = rejectEmDashes(String(updates.set_preference.key || "").trim()).slice(0, 48);
     const v = rejectEmDashes(String(updates.set_preference.value || "").trim()).slice(0, 160);
     if (k && v) {
       cleanPrefKey = k;
@@ -833,7 +873,7 @@ async function saveIdentityUpdates(env, updates) {
     }
   }
 
-  let personality = await loadPersonalityStrict(env);
+  let personality = await loadPersonalityStrict(env, sessionId);
   let memories = null;
   let preferences = null;
   const writes = [];
@@ -850,7 +890,7 @@ async function saveIdentityUpdates(env, updates) {
   }
 
   if (cleanMemory) {
-    const existingMem = env.TARS_STATE ? await env.TARS_STATE.get("memories", "json") : [];
+    const existingMem = await kvGetWithLegacyFallback(env, sessionId, "memories");
     const list = Array.isArray(existingMem) ? existingMem : [];
     const normNew = cleanMemory.toLowerCase();
     const deduped = list.filter((m) => String(m?.summary || "").trim().toLowerCase() !== normNew);
@@ -859,7 +899,7 @@ async function saveIdentityUpdates(env, updates) {
   }
 
   if (cleanPrefKey && cleanPrefVal) {
-    const existingPrefs = env.TARS_STATE ? await env.TARS_STATE.get("preferences", "json") : {};
+    const existingPrefs = await kvGetWithLegacyFallback(env, sessionId, "preferences");
     preferences = (existingPrefs && typeof existingPrefs === "object" && !Array.isArray(existingPrefs))
       ? { ...existingPrefs }
       : {};
@@ -872,13 +912,13 @@ async function saveIdentityUpdates(env, updates) {
 
   if (env.TARS_STATE) {
     if (updatePersonality) {
-      writes.push(env.TARS_STATE.put("personality", JSON.stringify(personality)));
+      writes.push(env.TARS_STATE.put(kvKeyForSession(sessionId, "personality"), JSON.stringify(personality)));
     }
     if (memories !== null) {
-      writes.push(env.TARS_STATE.put("memories", JSON.stringify(memories)));
+      writes.push(env.TARS_STATE.put(kvKeyForSession(sessionId, "memories"), JSON.stringify(memories)));
     }
     if (preferences !== null) {
-      writes.push(env.TARS_STATE.put("preferences", JSON.stringify(preferences)));
+      writes.push(env.TARS_STATE.put(kvKeyForSession(sessionId, "preferences"), JSON.stringify(preferences)));
     }
   }
 
@@ -887,7 +927,7 @@ async function saveIdentityUpdates(env, updates) {
   }
 
   if (memories === null || preferences === null) {
-    const fallbackStore = await loadIdentityStore(env);
+    const fallbackStore = await loadIdentityStore(env, sessionId);
     if (memories === null) memories = fallbackStore.memories;
     if (preferences === null) preferences = fallbackStore.preferences;
   }
@@ -902,11 +942,22 @@ function isAuthorized(request, env) {
 }
 
 export class TarsSession extends DurableObject {
+  async getSessionId() {
+    if (this._sessionId) return this._sessionId;
+    const stored = await this.ctx.storage.get("session_id");
+    this._sessionId = normalizeSessionId(stored || this.ctx.id?.name);
+    return this._sessionId;
+  }
+
   async fetch(request) {
     if (!isAuthorized(request, this.env)) {
       return jsonResponse({ error: "unauthorized" }, 401);
     }
     const url = new URL(request.url);
+    const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
+    this._sessionId = sessionId;
+    await this.ctx.storage.put("session_id", sessionId);
+
     if (url.pathname === "/internal/identity" && request.method === "POST") {
       let body = null;
       try {
@@ -915,9 +966,10 @@ export class TarsSession extends DurableObject {
         return jsonResponse({ error: "invalid_json" }, 400);
       }
       try {
-        const updated = await this.ctx.blockConcurrencyWhile(() => saveIdentityUpdates(this.env, body));
+        const updated = await this.ctx.blockConcurrencyWhile(() => saveIdentityUpdates(this.env, body, sessionId));
         return jsonResponse({
           status: "ok",
+          session: sessionId,
           personality: updated.personality,
           preferences: updated.preferences,
           memories_count: updated.memories.length,
@@ -967,6 +1019,8 @@ export class TarsSession extends DurableObject {
 
     const msgType = typeof msg.type === "string" ? msg.type : "";
 
+    const sessionId = await this.getSessionId();
+
     if (msgType === "ping") {
       ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
       return;
@@ -974,7 +1028,7 @@ export class TarsSession extends DurableObject {
 
     if (msgType === "hello") {
       const nowMs = Date.now();
-      const { personality, memories, preferences } = await loadIdentityStore(this.env);
+      const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
       const rawMood = await this.ctx.storage.get("mood");
       const mood = decayMood(rawMood, personality, nowMs);
       await this.ctx.storage.put("mood", mood);
@@ -1001,9 +1055,10 @@ export class TarsSession extends DurableObject {
     if (msgType === "event") {
       const nowMs = Date.now();
       const eventName = typeof msg.event === "string" ? msg.event.trim().toLowerCase() : "";
-      const { personality } = await loadIdentityStore(this.env);
+      const { personality } = await loadIdentityStore(this.env, sessionId);
       const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
       const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+      const absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
 
       const deltas = {};
       if (eventName === "shake") {
@@ -1045,7 +1100,7 @@ export class TarsSession extends DurableObject {
       if (Object.keys(deltas).length > 0) {
         const saved = await this.ctx.blockConcurrencyWhile(async () => {
           try {
-            return await saveIdentityUpdates(this.env, { personality_deltas: deltas });
+            return await saveIdentityUpdates(this.env, { personality_deltas: deltas }, sessionId);
           } catch {
             return null;
           }
@@ -1060,24 +1115,30 @@ export class TarsSession extends DurableObject {
       ]);
 
       if (msg.request_quip === true) {
+        const eventIdentity = await loadIdentityStore(this.env, sessionId);
         const quipPrompts = {
           shake: `[Physical event: the user just shook you repeatedly (${stats.shake_count_total} total shakes, local annoyance ${Math.round(mood.annoyance)}/100). React with 1 crisp, annoyed or deadpan sentence.]`,
           obstruction: `[Physical event: the user covered your front camera again (${stats.obstruction_count_total} total obstructions) so you flipped to the rear camera. React in 1 short sarcastic sentence.]`,
           ignored_prompt: `[Physical event: you glanced at the user after ${stats.ignore_streak} ignored nudges. Make 1 dry observation about them staring at their screen, or stay brief.]`,
-          absence_return: `[Physical event: the user returned after a long absence. Acknowledge it in 1 dry, non-generic sentence.]`,
+          absence_return: buildAbsenceQuipPrompt({
+            absenceSeconds: absenceSec,
+            localHour: msg.local_hour,
+            memories: eventIdentity.memories,
+            preferences: eventIdentity.preferences,
+          }),
         };
         const quipPrompt = quipPrompts[eventName];
         if (quipPrompt) {
           const systemPrompt = buildSystemPrompt(updatedPersonality, {
             mood,
             interaction_stats: stats,
-            absence_seconds: 0,
+            absence_seconds: absenceSec,
             memories: selectRelevantMemories(
-              (await loadIdentityStore(this.env)).memories,
-              eventName,
+              eventIdentity.memories,
+              eventName === "absence_return" ? "coffee preference project" : eventName,
               3
             ),
-            preferences: (await loadIdentityStore(this.env)).preferences,
+            preferences: eventIdentity.preferences,
           });
           const tiers = [
             () => thinkGroq(this.env, systemPrompt, [], quipPrompt, "", ""),
@@ -1094,7 +1155,7 @@ export class TarsSession extends DurableObject {
           }
           if (quipResult) {
             const tts = msg.include_tts !== false
-              ? await synthesizeSpeechB64(this.env, quipResult.action.speech, "draco")
+              ? await synthesizeSpeechB64(this.env, quipResult.action.speech, eventIdentity.preferences?.voice_speaker || "draco")
               : null;
             ws.send(
               JSON.stringify({
@@ -1104,6 +1165,7 @@ export class TarsSession extends DurableObject {
                 provider: quipResult.provider,
                 personality: updatedPersonality,
                 mood,
+                preferences: eventIdentity.preferences,
                 tts_audio_b64: tts?.audio_b64 || "",
                 tts_format: tts?.format || "",
                 tts_provider: tts?.provider || "",
@@ -1127,7 +1189,7 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "set_personality") {
-      const personality = await savePersonality(this.env, msg);
+      const personality = await savePersonality(this.env, msg, sessionId);
       ws.send(JSON.stringify({ type: "personality_updated", personality }));
       return;
     }
@@ -1140,9 +1202,11 @@ export class TarsSession extends DurableObject {
         return;
       }
       const updated = await this.ctx.blockConcurrencyWhile(async () =>
-        saveIdentityUpdates(this.env, {
-          set_preference: { key: "voice_speaker", value: rawSpeaker },
-        })
+        saveIdentityUpdates(
+          this.env,
+          { set_preference: { key: "voice_speaker", value: rawSpeaker } },
+          sessionId
+        )
       );
       const mood = decayMood(await this.ctx.storage.get("mood"), updated.personality, Date.now());
       ws.send(
@@ -1192,7 +1256,7 @@ export class TarsSession extends DurableObject {
         }
 
         const nowMs = Date.now();
-        const { personality, memories, preferences } = await loadIdentityStore(this.env);
+        const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
         const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
         const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
         const absenceSeconds = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
@@ -1284,7 +1348,7 @@ export class TarsSession extends DurableObject {
         if (Object.keys(identityUpdatePayload).length > 0) {
           const saved = await this.ctx.blockConcurrencyWhile(async () => {
             try {
-              return await saveIdentityUpdates(this.env, identityUpdatePayload);
+              return await saveIdentityUpdates(this.env, identityUpdatePayload, sessionId);
             } catch {
               // Catch inside blockConcurrencyWhile so DO is not terminated/reset on KV errors
               return null;
@@ -1369,9 +1433,10 @@ export default {
     }
 
     if (url.pathname === "/personality") {
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       if (request.method === "GET") {
-        const personality = await loadPersonality(env);
-        return jsonResponse({ status: "ok", personality });
+        const personality = await loadPersonality(env, sessionId);
+        return jsonResponse({ status: "ok", session: sessionId, personality });
       }
       if (request.method === "POST") {
         let body = null;
@@ -1380,18 +1445,20 @@ export default {
         } catch {
           return jsonResponse({ error: "invalid_json" }, 400);
         }
-        const personality = await savePersonality(env, body);
-        return jsonResponse({ status: "ok", personality });
+        const personality = await savePersonality(env, body, sessionId);
+        return jsonResponse({ status: "ok", session: sessionId, personality });
       }
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
 
     if (url.pathname === "/identity") {
       // Protected by isAuthorized(request, env) check above
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       if (request.method === "GET") {
-        const store = await loadIdentityStore(env);
+        const store = await loadIdentityStore(env, sessionId);
         return jsonResponse({
           status: "ok",
+          session: sessionId,
           personality: store.personality,
           preferences: store.preferences,
           memories_count: store.memories.length,
@@ -1399,16 +1466,17 @@ export default {
         });
       }
       if (request.method === "POST") {
-        const sessionId = url.searchParams.get("session") || "iphone4s-primary";
         const id = env.TARS_SESSION.idFromName(sessionId);
         const stub = env.TARS_SESSION.get(id);
-        return stub.fetch(new Request(new URL("/internal/identity", request.url).toString(), request));
+        const fwdUrl = new URL("/internal/identity", request.url);
+        fwdUrl.searchParams.set("session", sessionId);
+        return stub.fetch(new Request(fwdUrl.toString(), request));
       }
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
 
     if (url.pathname === "/ws") {
-      const sessionId = url.searchParams.get("session") || "iphone4s-primary";
+      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
       const id = env.TARS_SESSION.idFromName(sessionId);
       const stub = env.TARS_SESSION.get(id);
       return stub.fetch(request);
@@ -1434,4 +1502,6 @@ export {
   normalizeTarsAction,
   splitSpeechChunks,
   synthesizeSpeechB64,
+  kvKeyForSession,
+  buildAbsenceQuipPrompt,
 };
