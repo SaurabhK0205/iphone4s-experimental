@@ -3658,13 +3658,32 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setActive:NO error:nil];
-    [session setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [session setActive:YES error:nil];
+    NSError *sessionErr = nil;
+    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                          withOptions:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionMixWithOthers)
+                                error:&sessionErr];
+    if (!catOk) {
+        NSLog(@"[TTS] PlayAndRecord setup failed (err=%@); falling back to Playback", sessionErr);
+        [session setActive:NO error:nil];
+        sessionErr = nil;
+        if (![session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr]) {
+            NSLog(@"[TTS] Playback fallback failed: %@", sessionErr);
+            [self scheduleWakeListenerRestart:0.8];
+            return NO;
+        }
+    }
+    NSError *actErr = nil;
+    if (![session setActive:YES error:&actErr]) {
+        NSLog(@"[TTS] AudioSession setActive failed: %@", actErr);
+        [self scheduleWakeListenerRestart:0.8];
+        return NO;
+    }
 
     NSError *audioErr = nil;
     NSURL *url = [NSURL fileURLWithPath:path];
     _audioPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&audioErr];
     if (audioErr || !_audioPlayer) {
+        NSLog(@"[TTS] AVAudioPlayer init failed for %@: %@", [path lastPathComponent], audioErr);
         if (_audioPlayer) {
             [_audioPlayer release];
             _audioPlayer = nil;
@@ -3678,6 +3697,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _audioPlayer.meteringEnabled = YES;
     [_audioPlayer prepareToPlay];
     BOOL started = [_audioPlayer play];
+    NSLog(@"[TTS] play %@ started=%d duration=%.2fs", [path lastPathComponent], started, _audioPlayer.duration);
     if (started) {
         [self setSpeaking:YES];
         [self setStatusTitle:@"AGENT SPEAKING //" subtitle:[path lastPathComponent]];
