@@ -179,14 +179,18 @@ function buildSystemPrompt(personality, context = {}) {
     `1. Tone: Deadpan, dry, concise, witty when humor/sarcasm are high, brutally candid when honesty is high. Never artificially agreeable.\n` +
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud.\n` +
-    `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, an LED torch, and haptics.\n` +
-    `5. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
+    `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, front and rear cameras, an LED torch, and haptics.\n` +
+    `5. Voice Commands: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". If they also ask you to look at, identify, or describe what is in front of the camera, set "inspect_after_capture": true (otherwise false). When they ask to adjust your humor, honesty, sarcasm, curiosity, mischief, sociability, patience, or irritability setting, set "set_personality" with the requested trait key(s) and 0..100 integer value.\n` +
+    `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
     `  "expression": "neutral" | "happy" | "surprised" | "skeptical" | "angry" | "sleep" | "thinking",\n` +
     `  "look_at": [0.0, 0.0],\n` +
     `  "torch": false,\n` +
     `  "haptic": "pulse" | "double" | null,\n` +
+    `  "capture_camera": "front" | "back" | "both" | null,\n` +
+    `  "inspect_after_capture": false,\n` +
+    `  "set_personality": { "humor_percent": 50 } | null,\n` +
     `  "remember": "Optional short fact user shared (<=200 chars) or null",\n` +
     `  "set_preference": { "key": "pref_name", "value": "pref_value" } | null\n` +
     `}\n` +
@@ -243,8 +247,30 @@ function normalizeTarsAction(rawText) {
 
   const torch = Boolean(parsed.torch);
   const haptic = parsed.haptic === "pulse" || parsed.haptic === "double" ? parsed.haptic : null;
+  const rawCam = typeof parsed.capture_camera === "string" ? parsed.capture_camera.trim().toLowerCase() : "";
+  const captureCamera = rawCam === "front" || rawCam === "back" || rawCam === "both" ? rawCam : null;
+  const inspectAfterCapture = captureCamera !== null && Boolean(parsed.inspect_after_capture);
 
   const action = { speech, expression, look_at: lookAt, torch, haptic };
+  if (captureCamera) {
+    action.capture_camera = captureCamera;
+    action.inspect_after_capture = inspectAfterCapture;
+  }
+
+  if (parsed.set_personality && typeof parsed.set_personality === "object" && !Array.isArray(parsed.set_personality)) {
+    const persUpdates = {};
+    for (const key of PERSONALITY_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(parsed.set_personality, key)) {
+        const rawNum = Number(parsed.set_personality[key]);
+        if (Number.isFinite(rawNum)) {
+          persUpdates[key] = clampPercent(rawNum, DEFAULT_PERSONALITY[key]);
+        }
+      }
+    }
+    if (Object.keys(persUpdates).length > 0) {
+      action.set_personality = persUpdates;
+    }
+  }
 
   if (typeof parsed.remember === "string" && parsed.remember.trim()) {
     action.remember = rejectEmDashes(parsed.remember.trim()).slice(0, 200);
@@ -1367,6 +1393,16 @@ export class TarsSession extends DurableObject {
         let nextPersonality = personality;
         let nextPreferences = preferences;
         let nextMemoriesCount = memories.length;
+        if (result.action.set_personality) {
+          const updatedPers = await this.ctx.blockConcurrencyWhile(async () => {
+            try {
+              return await savePersonality(this.env, result.action.set_personality, sessionId);
+            } catch {
+              return null;
+            }
+          });
+          if (updatedPers) nextPersonality = updatedPers;
+        }
         const identityUpdatePayload = {};
         if (freshStats.total_turns % 5 === 0) {
           identityUpdatePayload.personality_deltas = { familiarity_percent: 1 };

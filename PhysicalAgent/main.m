@@ -1273,6 +1273,7 @@ static volatile int32_t s_activeProximityGen = 0;
 - (void)clearWakeInFlight;
 - (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs;
 - (void)updateWakeWaveformLevel:(float)dbfs;
+- (void)executeActionCameraCapture:(NSString *)camera inspect:(BOOL)inspect originalTranscript:(NSString *)origTranscript;
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision;
@@ -4807,6 +4808,68 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     return _wakeListeningActive;
 }
 
+- (void)executeActionCameraCapture:(NSString *)camera inspect:(BOOL)inspect originalTranscript:(NSString *)origTranscript {
+    NSString *cleanCam = [[camera lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *targetCam = [cleanCam isEqualToString:@"front"] ? @"front" : @"back";
+    NSUInteger targetGen = _edgeSessionGen;
+    PAEdgeWebSocketClient *targetClient = [_edgeClient retain];
+    NSString *camCopy = [targetCam copy];
+    NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
+
+    [self takeSnapshot:targetCam completion:^(NSString *imgPath, NSUInteger imgSize, NSError *imgErr) {
+        if (imgErr || !imgPath || imgSize == 0) {
+            NSLog(@"[Action] Camera capture (%@) failed: %@", camCopy, imgErr ? [imgErr localizedDescription] : @"empty");
+            [targetClient release];
+            [camCopy release];
+            [transcriptCopy release];
+            return;
+        }
+        NSLog(@"[Action] Captured %@ photo (%lu bytes): %@", camCopy, (unsigned long)imgSize, imgPath);
+        if (!inspect || targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+            [targetClient release];
+            [camCopy release];
+            [transcriptCopy release];
+            return;
+        }
+
+        NSString *imgPathCopy = [imgPath copy];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSData *imgData = [NSData dataWithContentsOfFile:imgPathCopy];
+            NSString *imgB64 = (imgData && [imgData length] > 0) ? [targetClient base64EncodeData:imgData] : nil;
+            [imgPathCopy release];
+
+            if (!imgB64 || [imgB64 length] == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [targetClient release];
+                    [camCopy release];
+                    [transcriptCopy release];
+                });
+                return;
+            }
+
+            NSString *promptText = ([transcriptCopy length] > 0)
+                ? [NSString stringWithFormat:@"Here is the %@ camera photo you just captured for: \"%@\". Describe what you see clearly.", camCopy, transcriptCopy]
+                : [NSString stringWithFormat:@"Here is the %@ camera photo you just captured. Describe what you see.", camCopy];
+            NSString *imgKey = [camCopy isEqualToString:@"back"] ? @"back_image_b64" : @"front_image_b64";
+            NSDictionary *payload = @{
+                @"type": @"turn",
+                @"text": promptText,
+                imgKey: imgB64,
+                @"include_tts": @(YES)
+            };
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
+                    [targetClient sendJSON:payload];
+                }
+                [targetClient release];
+                [camCopy release];
+                [transcriptCopy release];
+            });
+        });
+    }];
+}
+
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
     if (client != _edgeClient) return;
     _edgeWakeCheckSupported = NO;
@@ -4919,6 +4982,15 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
                 });
             }
+        }
+
+        NSString *captureCam = [action objectForKey:@"capture_camera"];
+        if ([captureCam isKindOfClass:[NSString class]] && [captureCam length] > 0) {
+            BOOL inspect = [[action objectForKey:@"inspect_after_capture"] boolValue];
+            NSString *origTranscript = [json objectForKey:@"transcript"];
+            [self executeActionCameraCapture:captureCam
+                                     inspect:inspect
+                          originalTranscript:([origTranscript isKindOfClass:[NSString class]] ? origTranscript : @"")];
         }
 
         NSString *ttsB64 = [json objectForKey:@"tts_audio_b64"];
