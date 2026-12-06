@@ -450,10 +450,10 @@ async function synthesizeWithGoogleTranslateTTS(text) {
     let totalBytes = 0;
     for (const chunk of chunks) {
       const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${encodeURIComponent(chunk)}`;
-      const resp = await fetch(url, {
-        headers: { "User-Agent": "Mozilla/5.0" },
-        signal: AbortSignal.timeout(5000),
-      });
+      const resp = await fetchWithBackoff(url, {
+        headers: { "User-Agent": "TARS-PhysicalAgent/1.0" },
+        signal: AbortSignal.timeout(4000),
+      }, 2);
       if (!resp.ok) return null;
       const bytes = new Uint8Array(await resp.arrayBuffer());
       if (bytes.length === 0) return null;
@@ -634,7 +634,8 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
   const deadlineMs = Date.now() + 14000;
   let lastErr = null;
   for (const model of models) {
-    if (Date.now() > deadlineMs) break;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 500) break;
     const body = {
       model,
       messages,
@@ -653,6 +654,7 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
           "User-Agent": "TARS-PhysicalAgent/1.0",
         },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(Math.min(6000, remainingMs)),
       });
       if (!resp.ok) {
         lastErr = new Error(`Groq ${model} HTTP ${resp.status}`);
