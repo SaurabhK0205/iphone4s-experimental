@@ -2239,7 +2239,7 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 
 - (void)handleSingleTap:(UITapGestureRecognizer *)gesture {
     [self registerUserActivityWithReason:@"screen_touch"];
-    if (_isRecording && _audioRecorder && [_audioRecorder isRecording]) {
+    if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
         [self playSoundNamed:@"tink"];
         _vadAutoStopEnabled = NO;
@@ -4151,6 +4151,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             dispatchVoicePayload(audioPathCopy, validImg);
         }];
     }];
+    if (_isRecording) {
+        [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
+    }
     return YES;
 }
 
