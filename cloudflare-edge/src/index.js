@@ -592,8 +592,8 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
   if (!env.GROQ_API_KEY) throw new Error("GROQ_API_KEY missing");
   const hasVision = Boolean(frontImageB64 || backImageB64);
   const models = hasVision
-    ? ["meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3.8-27b"]
-    : ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+    ? ["qwen/qwen3.8-27b", "meta-llama/llama-4-scout-17b-16e-instruct"]
+    : ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"];
   const messages = buildOpenAIMessages(systemPrompt, history, transcript, frontImageB64, backImageB64);
   let lastErr = null;
   for (const model of models) {
