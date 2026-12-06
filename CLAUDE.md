@@ -101,3 +101,9 @@ ssh iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tm
 7. **No Tight Polling Loops**: Never sleep-loop on socket connections without backoff.
 8. **No Secrets in Git**: Never commit `.ssh` keys or API credentials.
 9. **Author Identity**: All commits must be authored by `saurabhk0205 <saurabhk0205@gmail.com>`.
+
+---
+
+## 6. Automated PR Reviews (Sourcery & Multi-Model Gate)
+
+Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
