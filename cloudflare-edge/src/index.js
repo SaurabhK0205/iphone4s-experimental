@@ -1416,7 +1416,16 @@ export class TarsSession extends DurableObject {
         );
       }
       };
-      this._turnQueue = (this._turnQueue || Promise.resolve()).then(runTurn, runTurn);
+      const prev = this._turnQueue || Promise.resolve();
+      const next = prev.then(runTurn, runTurn);
+      this._turnQueue = next;
+      try {
+        await next;
+      } finally {
+        if (this._turnQueue === next) {
+          this._turnQueue = null;
+        }
+      }
       return;
     }
 

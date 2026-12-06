@@ -1258,8 +1258,6 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimer *_wakeRestartTimer;
     NSTimer *_wakeResponseTimer;
     NSUInteger _wakeGen;
-    pthread_mutex_t _wakeLock;
-    BOOL _wakeLockInitialized;
     BOOL _edgeWakeCheckSupported;
 }
 
@@ -1621,10 +1619,6 @@ static volatile int32_t s_activeProximityGen = 0;
     _wakeRingBuffer = NULL;
     _wakeGen = 0;
     _edgeWakeCheckSupported = NO;
-    if (!_wakeLockInitialized) {
-        pthread_mutex_init(&_wakeLock, NULL);
-        _wakeLockInitialized = YES;
-    }
     if (_activeCamera) {
         [_activeCamera release];
         _activeCamera = nil;
@@ -4451,18 +4445,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
-    if (count == 0) return;
-
-    NSData *wavToDispatch = nil;
-    NSUInteger capturedGen = 0;
-    BOOL notifyOnset = NO;
-    BOOL notifyLevel = NO;
-
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
-    if (!_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) {
-        if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-        return;
-    }
+    if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
 
     double sumSq = 0.0;
     for (NSUInteger i = 0; i < count; i++) {
@@ -4486,19 +4469,12 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
             _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
             _wakeSpeechSampleCount = preRoll;
-            notifyOnset = YES;
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS)", dbfs);
-        }
-        if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-        if (notifyOnset) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self setWakeListeningVisualState:YES levelDB:dbfs];
-            });
+            [self setWakeListeningVisualState:YES levelDB:dbfs];
         }
         return;
     }
 
-    notifyLevel = YES;
     _wakeSpeechSampleCount += count;
     if (dbfs >= kWakeSpeechThresholdDB) {
         _wakeLastVoiceTime = now;
@@ -4515,21 +4491,15 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 
         if (wavData && [wavData length] > 44) {
             _wakeUtteranceInFlight = YES;
-            capturedGen = _wakeGen;
-            wavToDispatch = [wavData retain];
+            NSUInteger capturedGen = _wakeGen;
+            NSData *wavToDispatch = [wavData retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self handleCapturedWakeWAVData:wavToDispatch generation:capturedGen];
+                [wavToDispatch release];
+            });
         }
-    }
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-
-    if (wavToDispatch) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self handleCapturedWakeWAVData:wavToDispatch generation:capturedGen];
-            [wavToDispatch release];
-        });
-    } else if (notifyLevel) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateWakeWaveformLevel:dbfs];
-        });
+    } else {
+        [self updateWakeWaveformLevel:dbfs];
     }
 }
 
@@ -4603,9 +4573,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeResponseTimer invalidate];
         _wakeResponseTimer = nil;
     }
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeUtteranceInFlight = NO;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 }
 
 - (void)onWakeResponseTimeout:(NSTimer *)timer {
@@ -4617,21 +4585,15 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (void)handleCapturedWakeWAVData:(NSData *)wavData generation:(NSUInteger)gen {
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
-    NSUInteger curGen = _wakeGen;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-
-    if (gen != curGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording || !_edgeWakeCheckSupported) {
+    if (gen != _wakeGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording || !_edgeWakeCheckSupported) {
         [self clearWakeInFlight];
         return;
     }
 
     [self stopWakeListener];
 
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeUtteranceInFlight = YES;
     NSUInteger sendWakeGen = _wakeGen;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
         _statusSubtitleLabel.text = @"Checking wake phrase...";
@@ -4657,16 +4619,12 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
             @"include_tts": @(YES)
         };
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_wakeLockInitialized) pthread_mutex_lock(&self->_wakeLock);
-            NSUInteger latestWakeGen = self->_wakeGen;
-            if (self->_wakeLockInitialized) pthread_mutex_unlock(&self->_wakeLock);
-
             BOOL valid = (targetGen == self->_edgeSessionGen &&
                           targetClient == self->_edgeClient &&
                           targetClient.isConnected &&
                           self->_wakeListenEnabled &&
                           self->_edgeWakeCheckSupported &&
-                          sendWakeGen == latestWakeGen);
+                          sendWakeGen == self->_wakeGen);
             if (valid && [targetClient sendJSON:payload]) {
                 if (self->_wakeResponseTimer) {
                     [self->_wakeResponseTimer invalidate];
@@ -4686,11 +4644,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (BOOL)startWakeListener {
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
-    BOOL alreadyActiveOrInFlight = (_wakeListeningActive || _wakeUtteranceInFlight);
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-
-    if (!_wakeListenEnabled || alreadyActiveOrInFlight || _isRecording) return NO;
+    if (!_wakeListenEnabled || _wakeListeningActive || _wakeUtteranceInFlight || _isRecording) return NO;
     if (_audioPlayer && [_audioPlayer isPlaying]) return NO;
     if (!_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported) return NO;
     if (_powerState == MonolithPowerStateObsidianStandby) return NO;
@@ -4700,21 +4654,16 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         _wakeRestartTimer = nil;
     }
 
-    // _wakeRingBuffer stays allocated across restarts and is freed in dealloc.
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    // _wakeRingBuffer stays allocated across restarts and is freed on main thread in dealloc.
     if (!_wakeRingBuffer) {
         _wakeRingBuffer = (int16_t *)calloc(kWakeRingSamples, sizeof(int16_t));
-        if (!_wakeRingBuffer) {
-            if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-            return NO;
-        }
+        if (!_wakeRingBuffer) return NO;
     }
     _wakeRingWritePos = 0;
     _wakeRingFilled = 0;
     _wakeTriggerRingPos = 0;
     _wakeSpeechSampleCount = 0;
     _wakeSpeechActive = NO;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
@@ -4735,7 +4684,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     fmt.mBytesPerPacket = 2;
     fmt.mBytesPerFrame = 2;
 
-    OSStatus st = AudioQueueNewInput(&fmt, WakeAudioInputCallback, self, NULL, NULL, 0, &_wakeQueue);
+    OSStatus st = AudioQueueNewInput(&fmt, WakeAudioInputCallback, self, CFRunLoopGetMain(), kCFRunLoopCommonModes, 0, &_wakeQueue);
     if (st != noErr || !_wakeQueue) {
         NSLog(@"[Wake] AudioQueueNewInput failed: %d", (int)st);
         _wakeQueue = NULL;
@@ -4743,10 +4692,8 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         return NO;
     }
 
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeGen++;
     _wakeListeningActive = YES;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     UInt32 bufBytes = kWakeBufSamples * sizeof(int16_t);
     for (int i = 0; i < kWakeNumQueueBufs; i++) {
@@ -4781,12 +4728,10 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeRestartTimer invalidate];
         _wakeRestartTimer = nil;
     }
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeListeningActive = NO;
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
     _wakeGen++;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     if (_wakeQueue) {
         AudioQueueStop(_wakeQueue, true);
@@ -4803,11 +4748,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeRestartTimer invalidate];
         _wakeRestartTimer = nil;
     }
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
-    BOOL inFlight = _wakeUtteranceInFlight;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-
-    if (!_wakeListenEnabled || inFlight || !_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported || _powerState == MonolithPowerStateObsidianStandby) {
+    if (!_wakeListenEnabled || _wakeUtteranceInFlight || !_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported || _powerState == MonolithPowerStateObsidianStandby) {
         return;
     }
     NSTimeInterval clamped = (delay < 0.1) ? 0.1 : delay;
@@ -4838,10 +4779,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (BOOL)wakeListeningActive {
-    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
-    BOOL active = _wakeListeningActive;
-    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
-    return active;
+    return _wakeListeningActive;
 }
 
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
@@ -5152,16 +5090,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeResponseTimer invalidate];
         _wakeResponseTimer = nil;
     }
-    if (_wakeLockInitialized) {
-        pthread_mutex_lock(&_wakeLock);
-        if (_wakeRingBuffer) {
-            free(_wakeRingBuffer);
-            _wakeRingBuffer = NULL;
-        }
-        pthread_mutex_unlock(&_wakeLock);
-        pthread_mutex_destroy(&_wakeLock);
-        _wakeLockInitialized = NO;
-    } else if (_wakeRingBuffer) {
+    if (_wakeRingBuffer) {
         free(_wakeRingBuffer);
         _wakeRingBuffer = NULL;
     }
