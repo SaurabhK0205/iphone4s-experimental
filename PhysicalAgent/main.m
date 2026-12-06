@@ -4881,33 +4881,32 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         }
         [pathsCopy release];
 
-        if (attached == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+        if (attached > 0) {
+            NSString *promptText = ([transcriptCopy length] > 0)
+                ? [NSString stringWithFormat:@"Analyze the captured photo(s) for user request: \"%@\". Tell the user clearly what you see.", transcriptCopy]
+                : @"Analyze the captured photo(s) and tell the user clearly what you see.";
+            [payload setObject:promptText forKey:@"text"];
+        }
+
+        NSDictionary *finalPayload = (attached > 0) ? [payload retain] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!finalPayload) {
                 if (blockSelf->_statusSubtitleLabel) {
                     blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
                 }
-                [retainedClient release];
-                [transcriptCopy release];
-                [blockSelf release];
-            });
-            return;
-        }
-
-        NSString *promptText = ([transcriptCopy length] > 0)
-            ? [NSString stringWithFormat:@"Analyze the captured photo(s) for user request: \"%@\". Tell the user clearly what you see.", transcriptCopy]
-            : @"Analyze the captured photo(s) and tell the user clearly what you see.";
-        [payload setObject:promptText forKey:@"text"];
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            BOOL sent = NO;
-            if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
-                sent = [retainedClient sendJSON:payload];
-            }
-            if (!sent) {
-                if (blockSelf->_statusSubtitleLabel) {
-                    blockSelf->_statusSubtitleLabel.text = @"Vision inspection send failed";
-                }
                 [blockSelf playSoundNamed:@"tink"];
+            } else {
+                BOOL sent = NO;
+                if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                    sent = [retainedClient sendJSON:finalPayload];
+                }
+                if (!sent) {
+                    if (blockSelf->_statusSubtitleLabel) {
+                        blockSelf->_statusSubtitleLabel.text = @"Vision inspection send failed";
+                    }
+                    [blockSelf playSoundNamed:@"tink"];
+                }
+                [finalPayload release];
             }
             [retainedClient release];
             [transcriptCopy release];
