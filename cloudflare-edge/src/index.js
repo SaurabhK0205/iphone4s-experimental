@@ -179,7 +179,9 @@ function buildSystemPrompt(personality, context = {}) {
     `  "expression": "neutral" | "happy" | "surprised" | "skeptical" | "angry" | "sleep" | "thinking",\n` +
     `  "look_at": [0.0, 0.0],\n` +
     `  "torch": false,\n` +
-    `  "haptic": "pulse" | "double" | null\n` +
+    `  "haptic": "pulse" | "double" | null,\n` +
+    `  "remember": "Optional short fact user shared (<=200 chars) or null",\n` +
+    `  "set_preference": { "key": "pref_name", "value": "pref_value" } | null\n` +
     `}\n` +
     `Valid expression names: neutral, happy, surprised, skeptical, angry, sleep, thinking.\n` +
     `look_at coordinates range from [-1.0, -1.0] (top-left) to [1.0, 1.0] (bottom-right), with [0.0, 0.0] centered.`
@@ -235,7 +237,20 @@ function normalizeTarsAction(rawText) {
   const torch = Boolean(parsed.torch);
   const haptic = parsed.haptic === "pulse" || parsed.haptic === "double" ? parsed.haptic : null;
 
-  return { speech, expression, look_at: lookAt, torch, haptic };
+  const action = { speech, expression, look_at: lookAt, torch, haptic };
+
+  if (typeof parsed.remember === "string" && parsed.remember.trim()) {
+    action.remember = rejectEmDashes(parsed.remember.trim()).slice(0, 200);
+  }
+  if (parsed.set_preference && typeof parsed.set_preference === "object" && !Array.isArray(parsed.set_preference)) {
+    const k = String(parsed.set_preference.key || "").trim().slice(0, 48);
+    const v = rejectEmDashes(String(parsed.set_preference.value || "").trim()).slice(0, 160);
+    if (k && v) {
+      action.set_preference = { key: k, value: v };
+    }
+  }
+
+  return action;
 }
 
 function uint8ArrayToBase64(bytes) {
@@ -1249,20 +1264,30 @@ export class TarsSession extends DurableObject {
         freshMood.updated_at = postMs;
 
         let nextPersonality = personality;
+        let nextPreferences = preferences;
+        let nextMemoriesCount = memories.length;
+        const identityUpdatePayload = {};
         if (freshStats.total_turns % 5 === 0) {
+          identityUpdatePayload.personality_deltas = { familiarity_percent: 1 };
+        }
+        if (result.action.remember) {
+          identityUpdatePayload.add_memory = result.action.remember;
+        }
+        if (result.action.set_preference) {
+          identityUpdatePayload.set_preference = result.action.set_preference;
+        }
+        if (Object.keys(identityUpdatePayload).length > 0) {
           const saved = await this.ctx.blockConcurrencyWhile(async () => {
             try {
-              return await saveIdentityUpdates(this.env, {
-                personality_deltas: { familiarity_percent: 1 },
-              });
+              return await saveIdentityUpdates(this.env, identityUpdatePayload);
             } catch {
               // Catch inside blockConcurrencyWhile so DO is not terminated/reset on KV errors
               return null;
             }
           });
-          if (saved?.personality) {
-            nextPersonality = saved.personality;
-          }
+          if (saved?.personality) nextPersonality = saved.personality;
+          if (saved?.preferences) nextPreferences = saved.preferences;
+          if (Array.isArray(saved?.memories)) nextMemoriesCount = saved.memories.length;
         }
         await Promise.all([
           this.ctx.storage.put("mood", freshMood),
@@ -1270,7 +1295,7 @@ export class TarsSession extends DurableObject {
         ]);
 
         const tts = msg.include_tts !== false
-          ? await synthesizeSpeechB64(this.env, result.action.speech, preferences?.voice_speaker || "draco")
+          ? await synthesizeSpeechB64(this.env, result.action.speech, nextPreferences?.voice_speaker || "draco")
           : null;
 
         ws.send(
@@ -1281,6 +1306,8 @@ export class TarsSession extends DurableObject {
             provider: result.provider,
             personality: nextPersonality,
             mood: freshMood,
+            preferences: nextPreferences,
+            memories_count: nextMemoriesCount,
             tts_audio_b64: tts?.audio_b64 || "",
             tts_format: tts?.format || "",
             tts_provider: tts?.provider || "",

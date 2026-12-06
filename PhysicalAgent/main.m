@@ -1129,6 +1129,7 @@ static volatile int32_t s_activeProximityGen = 0;
     UIView *_statusDot;
     UILabel *_statusTitleLabel;
     UILabel *_statusSubtitleLabel;
+    UILabel *_hudMetaLabel;
 
     // Timers & State
     NSTimer *_clockTimer;
@@ -1442,12 +1443,23 @@ static volatile int32_t s_activeProximityGen = 0;
     [_thoughtCard addSubview:_statusDot];
 
     // Status Title (Monospace Bold)
-    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 9, cardW - 44, 18)];
+    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 9, cardW - 134, 18)];
     _statusTitleLabel.backgroundColor = [UIColor clearColor];
     _statusTitleLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
     _statusTitleLabel.font = [UIFont fontWithName:@"Courier-Bold" size:11.0];
+    _statusTitleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
     [_thoughtCard addSubview:_statusTitleLabel];
+
+    // Glanceable Mood & Voice Accent Badge
+    _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 104, 10, 90, 16)];
+    _hudMetaLabel.backgroundColor = [UIColor clearColor];
+    _hudMetaLabel.textColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:0.78];
+    _hudMetaLabel.font = [UIFont fontWithName:@"Courier-Bold" size:9.5];
+    _hudMetaLabel.textAlignment = NSTextAlignmentRight;
+    _hudMetaLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    _hudMetaLabel.text = @"H75 | DRACO";
+    [_thoughtCard addSubview:_hudMetaLabel];
 
     // Status Subtitle (Clean Sans)
     _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 27, cardW - 44, 16)];
@@ -4008,7 +4020,20 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         id warmObj = [mood objectForKey:@"warmth"];
         float annoy = [annoyObj respondsToSelector:@selector(floatValue)] ? [annoyObj floatValue] : 0.0f;
         float warm = [warmObj respondsToSelector:@selector(floatValue)] ? [warmObj floatValue] : 50.0f;
+        NSInteger humorPct = 75;
+        NSString *voiceSpk = @"draco";
+        @synchronized(self) {
+            id hObj = [_cachedPersonality objectForKey:@"humor_percent"];
+            if ([hObj respondsToSelector:@selector(integerValue)]) humorPct = [hObj integerValue];
+            id vObj = [_cachedPreferences objectForKey:@"voice_speaker"];
+            if ([vObj isKindOfClass:[NSString class]] && [vObj length] > 0) voiceSpk = vObj;
+        }
+        NSString *badgeState = (annoy >= 60.0f) ? @"ANNOYED" : (warm >= 70.0f ? @"WARM" : [NSString stringWithFormat:@"H%ld", (long)humorPct]);
+        NSString *badgeText = [NSString stringWithFormat:@"%@ | %@", badgeState, [voiceSpk uppercaseString]];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_hudMetaLabel) {
+                self->_hudMetaLabel.text = badgeText;
+            }
             if (!self->_statusDot || self->_powerState != MonolithPowerStateActive) return;
             if (annoy >= 60.0f) {
                 self->_statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.15 alpha:1.0];
@@ -4568,6 +4593,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [_statusDot release];
     [_statusTitleLabel release];
     [_statusSubtitleLabel release];
+    [_hudMetaLabel release];
     if (_edgeClient) {
         _edgeClient.delegate = nil;
         [_edgeClient disconnect];
