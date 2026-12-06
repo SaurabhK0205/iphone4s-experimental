@@ -190,77 +190,88 @@ export async function callOpenAICompatibleStream({
     body.model = model;
   }
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      ...extraHeaders,
-    },
-    signal: AbortSignal.timeout(overallTimeoutMs),
-    body: JSON.stringify(body),
-  });
+  const controller = new AbortController();
+  const overallTimer = setTimeout(() => controller.abort(new Error(`Overall timeout (${overallTimeoutMs}ms)`)), overallTimeoutMs);
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    const err = new Error(`HTTP ${response.status}: ${errorText.slice(0, 300)}`);
-    err.status = response.status;
-    throw err;
-  }
-
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
-    const data = await response.json();
-    const msg = data?.choices?.[0]?.message;
-    const raw = msg?.content || msg?.reasoning_content || '';
-    return stripThinkBlocks(raw);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let sseBuffer = '';
-  let contentText = '';
-  let reasoningText = '';
-
+  let response;
   try {
-    while (true) {
-      const { done, value } = await readWithIdleTimeout(reader, idleTimeoutMs);
-      if (done) break;
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        ...extraHeaders,
+      },
+      signal: controller.signal,
+      body: JSON.stringify(body),
+    });
 
-      sseBuffer += decoder.decode(value, { stream: true });
-      if (sseBuffer.length > 1024 * 1024) {
-        throw new Error('SSE pending line exceeded 1 MiB safety limit');
-      }
-
-      const lines = sseBuffer.split('\n');
-      sseBuffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let chunk;
-        try {
-          chunk = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        const delta = chunk?.choices?.[0]?.delta;
-        if (typeof delta?.content === 'string') {
-          contentText += delta.content;
-        }
-        if (typeof delta?.reasoning_content === 'string') {
-          reasoningText += delta.reasoning_content;
-        }
-      }
+    if (!response.ok) {
+      const errorText = await response.text();
+      const err = new Error(`HTTP ${response.status}: ${errorText.slice(0, 300)}`);
+      err.status = response.status;
+      throw err;
     }
-  } finally {
-    reader.cancel().catch(() => {});
-  }
 
-  const strippedContent = stripThinkBlocks(contentText);
-  if (strippedContent) return strippedContent;
-  return stripThinkBlocks(reasoningText);
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
+      const data = await response.json();
+      const msg = data?.choices?.[0]?.message;
+      const raw = msg?.content || msg?.reasoning_content || '';
+      return stripThinkBlocks(raw);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+    let contentText = '';
+    let reasoningText = '';
+
+    try {
+      while (true) {
+        const { done, value } = await readWithIdleTimeout(reader, idleTimeoutMs);
+        if (done) break;
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        if (sseBuffer.length > 1024 * 1024) {
+          throw new Error('SSE pending line exceeded 1 MiB safety limit');
+        }
+
+        const lines = sseBuffer.split('\n');
+        sseBuffer = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          let chunk;
+          try {
+            chunk = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          const delta = chunk?.choices?.[0]?.delta;
+          if (typeof delta?.content === 'string') {
+            contentText += delta.content;
+          }
+          if (typeof delta?.reasoning_content === 'string') {
+            reasoningText += delta.reasoning_content;
+          }
+        }
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+
+    const strippedContent = stripThinkBlocks(contentText);
+    if (strippedContent) return strippedContent;
+    return stripThinkBlocks(reasoningText);
+  } finally {
+    clearTimeout(overallTimer);
+    if (controller.signal.aborted) {
+      response?.body?.cancel().catch(() => {});
+    }
+  }
 }
 
 export async function runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt }) {

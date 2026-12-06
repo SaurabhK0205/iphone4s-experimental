@@ -177,8 +177,8 @@ if (!posted) {
   process.exit(1);
 }
 
-if (result.verdict === 'REQUEST_CHANGES') {
-  console.error(`Deep Reasoning Auditor (${result.provider}) returned REQUEST_CHANGES. Gating PR #${PR_NUMBER}.`);
+if (result.verdict !== 'APPROVE') {
+  console.error(`Deep Reasoning Auditor (${result.provider}) returned ${result.verdict}. Gating PR #${PR_NUMBER}.`);
   process.exit(1);
 }
 
