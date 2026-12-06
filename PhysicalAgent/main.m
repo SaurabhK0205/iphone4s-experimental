@@ -4263,12 +4263,16 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             NSUInteger targetGen = _edgeSessionGen;
             PAEdgeWebSocketClient *targetClient = _edgeClient;
             NSString *ttsCopy = [[ttsB64 copy] autorelease];
+            NSString *ttsFormat = [json objectForKey:@"tts_format"];
+            NSString *ttsPath = ([ttsFormat isKindOfClass:[NSString class]] && [[ttsFormat lowercaseString] isEqualToString:@"wav"])
+                ? @"/tmp/tars_edge_tts.wav"
+                : @"/tmp/tars_edge_tts.mp3";
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 NSData *audioData = [targetClient base64DecodeString:ttsCopy];
-                BOOL wrote = (audioData && [audioData length] > 0 && [audioData writeToFile:@"/tmp/tars_edge_tts.mp3" atomically:YES]);
+                BOOL wrote = (audioData && [audioData length] > 0 && [audioData writeToFile:ttsPath atomically:YES]);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
-                    if (wrote && [self playAudioFilePath:@"/tmp/tars_edge_tts.mp3"]) {
+                    if (wrote && [self playAudioFilePath:ttsPath]) {
                         return;
                     }
                     [self setSpeaking:YES];
