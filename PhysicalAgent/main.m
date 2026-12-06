@@ -1129,6 +1129,7 @@ static volatile int32_t s_activeProximityGen = 0;
     UIView *_statusDot;
     UILabel *_statusTitleLabel;
     UILabel *_statusSubtitleLabel;
+    UILabel *_hudMetaLabel;
 
     // Timers & State
     NSTimer *_clockTimer;
@@ -1442,12 +1443,27 @@ static volatile int32_t s_activeProximityGen = 0;
     [_thoughtCard addSubview:_statusDot];
 
     // Status Title (Monospace Bold)
-    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 9, cardW - 44, 18)];
+    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 9, cardW - 148, 18)];
     _statusTitleLabel.backgroundColor = [UIColor clearColor];
     _statusTitleLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
-    _statusTitleLabel.font = [UIFont fontWithName:@"Courier-Bold" size:11.0];
+    _statusTitleLabel.font = [UIFont fontWithName:@"Courier-Bold" size:10.5];
+    _statusTitleLabel.adjustsFontSizeToFitWidth = YES;
+    _statusTitleLabel.minimumScaleFactor = 0.78;
+    _statusTitleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
     [_thoughtCard addSubview:_statusTitleLabel];
+
+    // Glanceable Mood & Voice Accent Badge
+    _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 116, 10, 104, 16)];
+    _hudMetaLabel.backgroundColor = [UIColor clearColor];
+    _hudMetaLabel.textColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:0.78];
+    _hudMetaLabel.font = [UIFont fontWithName:@"Courier-Bold" size:9.5];
+    _hudMetaLabel.textAlignment = NSTextAlignmentRight;
+    _hudMetaLabel.adjustsFontSizeToFitWidth = YES;
+    _hudMetaLabel.minimumScaleFactor = 0.75;
+    _hudMetaLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    _hudMetaLabel.text = @"H75 | DRACO";
+    [_thoughtCard addSubview:_hudMetaLabel];
 
     // Status Subtitle (Clean Sans)
     _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 27, cardW - 44, 16)];
@@ -1613,15 +1629,18 @@ static volatile int32_t s_activeProximityGen = 0;
         NSDictionary *cachedIdentity = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist"];
         NSDictionary *cachedPers = [cachedIdentity objectForKey:@"personality"];
         NSDictionary *cachedMood = [cachedIdentity objectForKey:@"mood"];
+        NSDictionary *cachedPrefs = [cachedIdentity objectForKey:@"preferences"];
         NSNumber *cachedSync = [cachedIdentity objectForKey:@"synced_at"];
         if (![cachedPers isKindOfClass:[NSDictionary class]]) cachedPers = nil;
         if (![cachedMood isKindOfClass:[NSDictionary class]]) cachedMood = nil;
+        if (![cachedPrefs isKindOfClass:[NSDictionary class]]) cachedPrefs = nil;
         NSTimeInterval cachedSyncVal = [cachedSync respondsToSelector:@selector(doubleValue)] ? [cachedSync doubleValue] : 0.0;
 
         NSString *urlCopy = [edgeURL copy];
         NSString *tokCopy = [edgeToken copy];
         NSDictionary *persCopy = [cachedPers copy];
         NSDictionary *moodCopy = [cachedMood copy];
+        NSDictionary *prefsCopy = [cachedPrefs copy];
         dispatch_async(dispatch_get_main_queue(), ^{
             @synchronized(self) {
                 if (!self->_cachedPersonality && persCopy) {
@@ -1630,9 +1649,23 @@ static volatile int32_t s_activeProximityGen = 0;
                 if (!self->_cachedMood && moodCopy) {
                     self->_cachedMood = [moodCopy retain];
                 }
+                if (!self->_cachedPreferences && prefsCopy) {
+                    self->_cachedPreferences = [prefsCopy retain];
+                }
                 if (self->_identitySyncedAt == 0.0 && cachedSyncVal > 0.0) {
                     self->_identitySyncedAt = cachedSyncVal;
                 }
+            }
+            if (self->_hudMetaLabel) {
+                NSInteger hPct = 75;
+                NSString *vSpk = @"draco";
+                @synchronized(self) {
+                    id hObj = [self->_cachedPersonality objectForKey:@"humor_percent"];
+                    if ([hObj respondsToSelector:@selector(integerValue)]) hPct = [hObj integerValue];
+                    id vObj = [self->_cachedPreferences objectForKey:@"voice_speaker"];
+                    if ([vObj isKindOfClass:[NSString class]] && [vObj length] > 0) vSpk = vObj;
+                }
+                self->_hudMetaLabel.text = [NSString stringWithFormat:@"H%ld | %@", (long)hPct, [vSpk uppercaseString]];
             }
             if (self->_edgeSessionGen == 0) {
                 [self connectEdgeURL:urlCopy token:tokCopy];
@@ -1641,6 +1674,7 @@ static volatile int32_t s_activeProximityGen = 0;
             [tokCopy release];
             [persCopy release];
             [moodCopy release];
+            [prefsCopy release];
         });
     });
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -4003,22 +4037,39 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         }
     });
 
-    if ([mood isKindOfClass:[NSDictionary class]]) {
-        id annoyObj = [mood objectForKey:@"annoyance"];
-        id warmObj = [mood objectForKey:@"warmth"];
-        float annoy = [annoyObj respondsToSelector:@selector(floatValue)] ? [annoyObj floatValue] : 0.0f;
-        float warm = [warmObj respondsToSelector:@selector(floatValue)] ? [warmObj floatValue] : 50.0f;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!self->_statusDot || self->_powerState != MonolithPowerStateActive) return;
-            if (annoy >= 60.0f) {
-                self->_statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.15 alpha:1.0];
-            } else if (warm >= 70.0f) {
-                self->_statusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.95 blue:0.68 alpha:1.0];
-            } else {
-                self->_statusDot.backgroundColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:1.0];
-            }
-        });
+    float annoy = 0.0f;
+    float warm = 50.0f;
+    NSInteger humorPct = 75;
+    NSString *voiceSpk = @"draco";
+    BOOL hasMood = NO;
+    @synchronized(self) {
+        if ([_cachedMood isKindOfClass:[NSDictionary class]]) {
+            hasMood = YES;
+            id annoyObj = [_cachedMood objectForKey:@"annoyance"];
+            id warmObj = [_cachedMood objectForKey:@"warmth"];
+            annoy = [annoyObj respondsToSelector:@selector(floatValue)] ? [annoyObj floatValue] : 0.0f;
+            warm = [warmObj respondsToSelector:@selector(floatValue)] ? [warmObj floatValue] : 50.0f;
+        }
+        id hObj = [_cachedPersonality objectForKey:@"humor_percent"];
+        if ([hObj respondsToSelector:@selector(integerValue)]) humorPct = [hObj integerValue];
+        id vObj = [_cachedPreferences objectForKey:@"voice_speaker"];
+        if ([vObj isKindOfClass:[NSString class]] && [vObj length] > 0) voiceSpk = vObj;
     }
+    NSString *badgeState = (hasMood && annoy >= 60.0f) ? @"ANNOYED" : ((hasMood && warm >= 70.0f) ? @"WARM" : [NSString stringWithFormat:@"H%ld", (long)humorPct]);
+    NSString *badgeText = [NSString stringWithFormat:@"%@ | %@", badgeState, [voiceSpk uppercaseString]];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_hudMetaLabel) {
+            self->_hudMetaLabel.text = badgeText;
+        }
+        if (!hasMood || !self->_statusDot || self->_powerState != MonolithPowerStateActive) return;
+        if (annoy >= 60.0f) {
+            self->_statusDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.65 blue:0.15 alpha:1.0];
+        } else if (warm >= 70.0f) {
+            self->_statusDot.backgroundColor = [UIColor colorWithRed:0.18 green:0.95 blue:0.68 alpha:1.0];
+        } else {
+            self->_statusDot.backgroundColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:1.0];
+        }
+    });
 }
 
 - (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera {
@@ -4568,6 +4619,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [_statusDot release];
     [_statusTitleLabel release];
     [_statusSubtitleLabel release];
+    [_hudMetaLabel release];
     if (_edgeClient) {
         _edgeClient.delegate = nil;
         [_edgeClient disconnect];
