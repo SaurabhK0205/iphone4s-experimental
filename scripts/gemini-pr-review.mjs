@@ -97,10 +97,9 @@ const userPrompt = `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}`;
 async function tryGeminiModels() {
   if (!GEMINI_API_KEY) return { reviewBody: null, verdict: null, lastError: 'GEMINI_API_KEY missing' };
   const candidateModels = [
-    'gemini-3.8-flash',
-    'gemini-flash-latest',
-    'gemini-flash-lite-latest',
     'gemini-2.5-flash',
+    'gemini-flash-lite-latest',
+    'gemini-flash-latest',
   ];
   let lastError = null;
 
