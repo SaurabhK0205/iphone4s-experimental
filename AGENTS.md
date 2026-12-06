@@ -73,16 +73,19 @@ Adapted from the production standards of `reeler` (`instagram-saved-reels`):
    - **PRs always target `staging`**: Open topic pull requests against `staging` for all features, fixes, UI updates, and toolchain changes.
    - **Promotion to `main`**: Once changes are merged and thoroughly verified on `staging` (including physical hardware testing on iPhone 4S), open a promotion PR from `staging` into `main`. The owner merges `staging` into `main`.
 2. **Multi-Model AI Code Review Gates (BLOCKING)**:
-   Every opened or updated PR is automatically audited by five specialized AI reviewers:
+   Every opened or updated PR is audited by six configured AI reviewers:
    - **CodeRabbit AI**: Real-time architectural and diff analysis via `.coderabbit.yaml`.
    - **Sourcery AI**: Automated PR review via the `Sourcery review` GitHub App. Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
+   - **Cubic AI**: Automated PR review via the `cubic` GitHub App.
    - **Qodo PR-Agent**: Automated code review powered by Gemini via `.github/workflows/pr-agent.yml` and `.pr_agent.toml`.
    - **Gemini Code Auditor**: Production quality, anti-AI-slop, and hardware constraint review via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
    - **NVIDIA Nemotron 3 Ultra 550B Auditor**: Deep architectural, concurrency, and security reasoning via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
-3. **Addressing Review Findings**:
-   - **NEVER merge while an automated review or re-check is running**.
-   - Review every finding: for valid issues, fix and push to the topic branch; for false positives, provide documented technical reasoning.
-   - All reviewer checks must be completed and passing before merge.
+3. **Addressing Review Findings (ZERO UNRESOLVED COMMENTS)**:
+   - **NEVER merge while any check, automated review, or re-review is still running**.
+   - **Zero Unresolved Comments Policy**: No PR may be merged until **every single comment, inline thread, and summary/check-output finding** from **all** configured AI reviewers (CodeRabbit, Sourcery, Cubic, Qodo, Gemini, NVIDIA Nemotron) has been addressed, no matter how big or small (high, medium, low, or nitpick).
+   - **All Active Checks Must Pass**: All active reviewer and CI checks must complete successfully before merge (if a hosted app such as CodeRabbit is explicitly skipped due to OSS rate limits, all other active checks must pass).
+   - **Iterative Fix-Wait-Verify Loop**: After pushing fixes for review findings, ALWAYS wait for all checks and new review comments on the new commit to finish appearing, inspect every new comment/finding, and repeat the fix-and-wait loop until zero unresolved comments remain and all active checks pass.
+   - For genuine issues: fix in code, push to the topic branch, and resolve the review thread after verifying the fix; for false positives or intentional design choices: reply with documented technical reasoning and resolve the thread.
 4. **Zero AI Slop Rule**:
    - Strictly ban em-dash characters in code, documentation, strings, or commit messages. Use colons (:), standard hyphens (-), or parentheses instead.
    - Ban sycophantic praise, robot apologies, conversational filler, and generic boilerplate.
