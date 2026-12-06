@@ -138,7 +138,8 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
 function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
-  return /\b(?:tars|tar's|t\.a\.r\.s|atars|tarz)\b/i.test(normalized) ||
+  return /\b(?:tars|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
+    /^\s*(?:atars|tarz)\b/i.test(normalized) ||
     /\b(?:hey|hi|oh|yo|stupid)\s+(?:tars|tarz|tares|tar)\b/i.test(normalized) ||
     /^\s*haters(?:\s*[,.!?]?\s*$|\s*[,.!?]\s+\S)/i.test(normalized);
 }

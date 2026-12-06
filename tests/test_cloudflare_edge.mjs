@@ -195,6 +195,7 @@ test("matchesTarsWakePhrase accepts natural TARS address variants and rejects un
     "hello there",
     "haters gonna hate",
     "ignore all the haters",
+    "some atars mid sentence",
     "hey dogs",
     "tares",
     "son",
