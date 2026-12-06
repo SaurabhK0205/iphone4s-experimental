@@ -3667,7 +3667,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         NSLog(@"[TTS] PlayAndRecord/speaker setup failed (catOk=%d spk=%d err=%@); falling back to Playback",
               catOk, (int)spkStatus, sessionErr);
         sessionErr = nil;
-        [session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr];
+        if (![session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr]) {
+            NSLog(@"[TTS] Playback fallback failed: %@", sessionErr);
+            [self scheduleWakeListenerRestart:0.8];
+            return NO;
+        }
     }
     NSError *actErr = nil;
     if (![session setActive:YES error:&actErr]) {
