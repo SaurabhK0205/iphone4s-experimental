@@ -3509,7 +3509,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setActive:NO error:nil];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+    UInt32 audioRouteOverride = kAudioSessionOverrideAudioRoute_Speaker;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(audioRouteOverride), &audioRouteOverride);
     [session setActive:YES error:nil];
 
     NSError *audioErr = nil;
@@ -3524,6 +3527,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 
     _audioPlayer.delegate = self;
+    _audioPlayer.volume = 1.0f;
     _audioPlayer.meteringEnabled = YES;
     [_audioPlayer prepareToPlay];
     BOOL started = [_audioPlayer play];
@@ -3549,6 +3553,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
     [self setSpeaking:NO];
     [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
+    if (_reactionTimer) {
+        [_reactionTimer invalidate];
+        _reactionTimer = nil;
+    }
+    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
@@ -3562,6 +3571,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _micMeterTimer = nil;
     }
     [self setSpeaking:NO];
+    if (_reactionTimer) {
+        [_reactionTimer invalidate];
+        _reactionTimer = nil;
+    }
+    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
