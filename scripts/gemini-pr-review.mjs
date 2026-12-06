@@ -280,8 +280,24 @@ async function runReview() {
       }
 
       const data = await response.json();
-      reviewBody = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (reviewBody) break;
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const candidateText = parts
+        .filter((p) => !p?.thought && typeof p?.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+      if (!candidateText) {
+        lastError = `Empty response from ${modelName}`;
+        continue;
+      }
+      const { verdict: parsedVerdict } = extractVerdict(candidateText);
+      if (!parsedVerdict) {
+        console.warn(`Gemini model ${modelName} returned no valid verdict; trying next model.`);
+        lastError = `No valid verdict from ${modelName}`;
+        continue;
+      }
+      reviewBody = candidateText;
+      break;
     } catch (err) {
       console.warn(`Gemini model ${modelName} failed:`, err.message || err);
       lastError = err.message || err;
