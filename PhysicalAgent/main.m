@@ -1217,12 +1217,27 @@ static volatile int32_t s_activeProximityGen = 0;
     NSDictionary *_cachedPersonality;
     NSDictionary *_cachedMood;
     NSTimeInterval _identitySyncedAt;
+
+    // Step 2: Local Behaviour Engine (deterministic, offline-capable)
+    float _localAnnoyance;
+    float _localCuriosity;
+    NSUInteger _recentShakeCount;
+    NSUInteger _recentObstructionCount;
+    NSUInteger _ignoreStreak;
+    NSTimeInterval _lastShakeEpisodeTime;
+    NSTimeInterval _lastObstructionEpisodeTime;
+    NSTimeInterval _sulkingUntil;
+    NSTimeInterval _lastProactiveGlanceTime;
+    BOOL _pendingProactiveResponse;
+    NSTimer *_behaviourTickTimer;
 }
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (void)disconnectEdge;
 - (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera;
 - (NSDictionary *)getEdgeStatus;
+- (NSDictionary *)getBehaviourStatus;
+- (BOOL)triggerBehaviourEventNamed:(NSString *)eventName;
 
 - (void)setupProceduralEngine;
 - (void)onProceduralDisplayLink:(CADisplayLink *)link;
@@ -1474,6 +1489,7 @@ static volatile int32_t s_activeProximityGen = 0;
     if (_antiBlankTimer) { [_antiBlankTimer invalidate]; _antiBlankTimer = nil; }
     if (_obstructionTimer) { [_obstructionTimer invalidate]; _obstructionTimer = nil; }
     if (_rearFlipTimer) { [_rearFlipTimer invalidate]; _rearFlipTimer = nil; }
+    if (_behaviourTickTimer) { [_behaviourTickTimer invalidate]; _behaviourTickTimer = nil; }
     if (_reactionTimer) { [_reactionTimer invalidate]; _reactionTimer = nil; }
     if (_waveTimer) { [_waveTimer invalidate]; _waveTimer = nil; }
 
@@ -1546,8 +1562,19 @@ static volatile int32_t s_activeProximityGen = 0;
     _isTransitioningOrientation = NO;
     _lastOrientationChangeTime = 0.0;
 
-    // Phase 3.4: Untethered Cloudflare Edge WebSocket Client
+    // Phase 3.4: Untethered Cloudflare Edge WebSocket Client & Behaviour Engine
     _edgeSessionGen = 0;
+    _localAnnoyance = 0.0f;
+    _localCuriosity = 32.0f;
+    _recentShakeCount = 0;
+    _recentObstructionCount = 0;
+    _ignoreStreak = 0;
+    _lastShakeEpisodeTime = 0.0;
+    _lastObstructionEpisodeTime = 0.0;
+    _sulkingUntil = 0.0;
+    _lastProactiveGlanceTime = CACurrentMediaTime();
+    _pendingProactiveResponse = NO;
+    _behaviourTickTimer = [NSTimer scheduledTimerWithTimeInterval:10.0 target:self selector:@selector(behaviourTick:) userInfo:nil repeats:YES];
     _edgeClient = [[PAEdgeWebSocketClient alloc] init];
     _edgeClient.delegate = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -2180,7 +2207,11 @@ static volatile int32_t s_activeProximityGen = 0;
 - (void)revertToNeutral {
     _reactionTimer = nil;
     if (_powerState != MonolithPowerStateActive) return;
-    [self setExpression:@"neutral"];
+    if (CACurrentMediaTime() < _sulkingUntil) {
+        [self setExpression:(_localAnnoyance >= 65.0f ? @"annoyed" : @"skeptic")];
+    } else {
+        [self setExpression:@"neutral"];
+    }
     [self lookAtX:0.0f y:0.0f duration:0.25];
 }
 
@@ -2322,8 +2353,8 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 
 // Double Tap: Joyful Glee Celebration Bounce
 - (void)handleDoubleTap:(UITapGestureRecognizer *)gesture {
-    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-    [self playSoundNamed:@"chirp"];
+    [self registerUserActivityWithReason:@"screen_touch"];
+    [self handleBehaviourTapGlee];
 
     if (_reactionTimer) {
         [_reactionTimer invalidate];
@@ -3134,13 +3165,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             }
             blockSelf->_activeCamera = [@"back" copy];
 
-            [blockSelf setExpression:@"annoyed" duration:0.22];
+            [blockSelf handleBehaviourObstruction];
             [blockSelf lookAtX:0.0f y:0.0f duration:0.18];
-            [blockSelf setStatusTitle:@"OPTICAL OBSTRUCTION //" subtitle:@"Switching to rear 8MP sensor"];
 
-            // Double mechanical ERM haptic pulse + crisp acoustic cue
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-            [blockSelf playSoundNamed:@"beep"];
             [blockSelf retain];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (blockSelf && blockSelf->_lifecycleGen == gen && blockSelf->_proximityEpisodeGen == episodeGen && blockSelf->_isForegroundActive) {
@@ -3209,6 +3236,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)registerUserActivityWithReason:(NSString *)reason {
     _lastActivityTime = CACurrentMediaTime();
+    if ([reason isEqualToString:@"screen_touch"] ||
+        [reason isEqualToString:@"remote_command"] ||
+        [reason isEqualToString:@"edge_action"]) {
+        _ignoreStreak = 0;
+        _pendingProactiveResponse = NO;
+    }
     if (_powerState != MonolithPowerStateActive) {
         [self transitionToPowerState:MonolithPowerStateActive reason:(reason ? reason : @"activity")];
     }
@@ -3418,25 +3451,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!blockSelf) return;
                 [blockSelf registerUserActivityWithReason:@"motion_shake"];
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-                [blockSelf playSoundNamed:@"beep"];
-
-                if (blockSelf->_reactionTimer) {
-                    [blockSelf->_reactionTimer invalidate];
-                    blockSelf->_reactionTimer = nil;
-                }
-
-                [blockSelf setExpression:@"confused" duration:0.15];
-
-                // Dizzy wobble animation on eye container
-                CAKeyframeAnimation *wobble = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-                wobble.values = @[ @(0.0f), @(-0.10f), @(0.10f), @(-0.06f), @(0.04f), @(0.0f) ];
-                wobble.duration = 0.35;
-                wobble.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-                [blockSelf->_eyeContainer.layer addAnimation:wobble forKey:@"dizzyWobble"];
-
-                [blockSelf setStatusTitle:@"MOTION JOLT //" subtitle:[NSString stringWithFormat:@"Shake detected (%.1fg)", mag]];
-                blockSelf->_reactionTimer = [NSTimer scheduledTimerWithTimeInterval:2.2 target:blockSelf selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+                [blockSelf handleBehaviourShakeWithMagnitude:mag];
             });
         }
     } else if (!_isInterpolating && !_isPanning && !_isBlinking && (!_reactionTimer || ![_reactionTimer isValid])) {
@@ -3612,6 +3627,184 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     });
 }
 
+#pragma mark - Step 2: Deterministic Local Behaviour Engine
+
+- (void)emitEdgeEvent:(NSString *)eventName {
+    if (!eventName || !_edgeClient || !_edgeClient.isConnected) return;
+    [_edgeClient sendJSON:@{ @"type": @"event", @"event": eventName }];
+}
+
+- (NSDictionary *)getBehaviourStatus {
+    BOOL isSulking = (CACurrentMediaTime() < _sulkingUntil);
+    return @{
+        @"local_annoyance": @(_localAnnoyance),
+        @"local_curiosity": @(_localCuriosity),
+        @"recent_shakes": @(_recentShakeCount),
+        @"recent_obstructions": @(_recentObstructionCount),
+        @"ignore_streak": @(_ignoreStreak),
+        @"is_sulking": @(isSulking)
+    };
+}
+
+- (void)handleBehaviourShakeWithMagnitude:(double)mag {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_lastShakeEpisodeTime == 0.0 || (now - _lastShakeEpisodeTime) > 45.0) {
+        _recentShakeCount = 1;
+    } else {
+        _recentShakeCount++;
+    }
+    _lastShakeEpisodeTime = now;
+    _localAnnoyance = fminf(100.0f, _localAnnoyance + 22.0f);
+    _pendingProactiveResponse = NO;
+
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"beep"];
+
+    if (_reactionTimer) {
+        [_reactionTimer invalidate];
+        _reactionTimer = nil;
+    }
+
+    if (_recentShakeCount >= 3 || _localAnnoyance >= 65.0f) {
+        _sulkingUntil = now + 15.0;
+        [self setExpression:@"angry" duration:0.16];
+        [self setStatusTitle:@"MOTION JOLT //" subtitle:@"Seriously. Stop."];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+        });
+    } else if (_recentShakeCount == 2 || _localAnnoyance >= 40.0f) {
+        [self setExpression:@"skeptic" duration:0.16];
+        [self setStatusTitle:@"MOTION JOLT //" subtitle:@"Could you not?"];
+    } else {
+        [self setExpression:@"confused" duration:0.15];
+        [self setStatusTitle:@"MOTION JOLT //" subtitle:[NSString stringWithFormat:@"Shake detected (%.1fg)", mag]];
+    }
+
+    if (!_reducedMotion) {
+        CAKeyframeAnimation *wobble = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+        wobble.values = @[ @(0.0f), @(-0.10f), @(0.10f), @(-0.06f), @(0.04f), @(0.0f) ];
+        wobble.duration = 0.35;
+        wobble.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [_eyeContainer.layer addAnimation:wobble forKey:@"dizzyWobble"];
+    }
+
+    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:2.2 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    [self emitEdgeEvent:@"shake"];
+}
+
+- (void)handleBehaviourObstruction {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_lastObstructionEpisodeTime == 0.0 || (now - _lastObstructionEpisodeTime) > 60.0) {
+        _recentObstructionCount = 1;
+    } else {
+        _recentObstructionCount++;
+    }
+    _lastObstructionEpisodeTime = now;
+    _localAnnoyance = fminf(100.0f, _localAnnoyance + 18.0f);
+    _pendingProactiveResponse = NO;
+
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"beep"];
+
+    if (_recentObstructionCount >= 2 || _localAnnoyance >= 50.0f) {
+        _sulkingUntil = now + 12.0;
+        [self setExpression:@"angry" duration:0.20];
+        [self setStatusTitle:@"OPTICAL OBSTRUCTION //" subtitle:@"Really? Again?"];
+    } else {
+        [self setExpression:@"annoyed" duration:0.22];
+        [self setStatusTitle:@"OPTICAL OBSTRUCTION //" subtitle:@"Switching to rear 8MP sensor"];
+    }
+
+    [self emitEdgeEvent:@"obstruction"];
+}
+
+- (void)handleBehaviourTapGlee {
+    _localAnnoyance = fmaxf(0.0f, _localAnnoyance - 12.0f);
+    _sulkingUntil = 0.0;
+    _ignoreStreak = 0;
+    _pendingProactiveResponse = NO;
+
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"chirp"];
+    [self emitEdgeEvent:@"tap_glee"];
+}
+
+- (void)triggerProactiveCuriosityGlance {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_powerState != MonolithPowerStateActive || !_isForegroundActive || now < _sulkingUntil ||
+        _isPanning || _isSpeaking || (_reactionTimer && [_reactionTimer isValid])) {
+        return;
+    }
+    _lastProactiveGlanceTime = now;
+    _pendingProactiveResponse = YES;
+
+    [self setExpression:@"skeptic" duration:0.24];
+    if (!_reducedMotion) {
+        CGFloat gx = (arc4random_uniform(2) == 0) ? -0.55f : 0.55f;
+        [self lookAtX:gx y:-0.15f duration:0.28];
+    }
+    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.4 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+}
+
+- (void)behaviourTick:(NSTimer *)timer {
+    _localAnnoyance = fmaxf(0.0f, _localAnnoyance - 2.0f);
+
+    if (_powerState != MonolithPowerStateActive || !_isForegroundActive) {
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now < _sulkingUntil) {
+        return;
+    }
+    if ((!_reactionTimer || ![_reactionTimer isValid]) &&
+        ([_currentExpression isEqualToString:@"annoyed"] ||
+         [_currentExpression isEqualToString:@"angry"] ||
+         [_currentExpression isEqualToString:@"skeptic"])) {
+        [self revertToNeutral];
+    }
+
+    if (_pendingProactiveResponse && (now - _lastProactiveGlanceTime) >= 18.0) {
+        _pendingProactiveResponse = NO;
+        _ignoreStreak++;
+        if (_ignoreStreak % 2 == 0) {
+            [self emitEdgeEvent:@"ignored_prompt"];
+        }
+    }
+
+    NSTimeInterval cooldown = 45.0 + (NSTimeInterval)MIN(_ignoreStreak, (NSUInteger)6) * 30.0;
+    if ((now - _lastProactiveGlanceTime) >= cooldown && (now - _lastActivityTime) >= 20.0) {
+        [self triggerProactiveCuriosityGlance];
+    }
+}
+
+- (BOOL)triggerBehaviourEventNamed:(NSString *)eventName {
+    if (![eventName isKindOfClass:[NSString class]]) return NO;
+    NSString *ev = [eventName lowercaseString];
+    if ([ev isEqualToString:@"shake"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        [self handleBehaviourShakeWithMagnitude:2.4];
+        return YES;
+    }
+    if ([ev isEqualToString:@"obstruction"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        [self handleBehaviourObstruction];
+        return YES;
+    }
+    if ([ev isEqualToString:@"tap_glee"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        [self handleBehaviourTapGlee];
+        [self setExpression:@"glee"];
+        if (_reactionTimer) { [_reactionTimer invalidate]; _reactionTimer = nil; }
+        _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+        return YES;
+    }
+    if ([ev isEqualToString:@"proactive_glance"]) {
+        [self triggerProactiveCuriosityGlance];
+        return YES;
+    }
+    return NO;
+}
+
 #pragma mark - Untethered Cloudflare Edge WebSocket Integration
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token {
@@ -3650,7 +3843,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"identity_cached": @([persCopy count] > 0),
         @"personality": persCopy,
         @"mood": moodCopy,
-        @"identity_synced_at": @(syncedAt)
+        @"identity_synced_at": @(syncedAt),
+        @"behaviour": [self getBehaviourStatus]
     };
 }
 
@@ -3973,7 +4167,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"identity_cached": @([persCopy count] > 0),
         @"personality": persCopy,
         @"mood": moodCopy,
-        @"identity_synced_at": @(syncedAt)
+        @"identity_synced_at": @(syncedAt),
+        @"behaviour": [self getBehaviourStatus]
     };
 }
 
@@ -3988,6 +4183,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (_antiBlankTimer) { [_antiBlankTimer invalidate]; _antiBlankTimer = nil; }
     if (_obstructionTimer) { [_obstructionTimer invalidate]; _obstructionTimer = nil; }
     if (_rearFlipTimer) { [_rearFlipTimer invalidate]; _rearFlipTimer = nil; }
+    if (_behaviourTickTimer) { [_behaviourTickTimer invalidate]; _behaviourTickTimer = nil; }
     _obstructionActive = NO;
     _obstructionRetryCount = 0;
     _rearFlipRetryCount = 0;
@@ -4013,6 +4209,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_motionManager stopAccelerometerUpdates];
         [_motionManager release];
         _motionManager = nil;
+    }
+    if (_behaviourTickTimer) {
+        [_behaviourTickTimer invalidate];
+        _behaviourTickTimer = nil;
     }
     if (_motionQueue) {
         [_motionQueue cancelAllOperations];
@@ -4756,6 +4956,28 @@ static void *SocketServerThread(void *arg) {
                                     [resp setObject:@"failed" forKey:@"status"];
                                     [resp setObject:@"edge_not_connected" forKey:@"error"];
                                 }
+                                NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                    SafeSendAndClose(ctx, data);
+                                    [ctx release];
+                                });
+                            });
+                        }
+                    } else if ([command isEqualToString:@"behaviour_event"]) {
+                        NSString *ev = [cmdDict objectForKey:@"event"];
+                        if (!ev || ![ev isKindOfClass:[NSString class]] || [ev length] == 0) {
+                            [response setObject:@"invalid_parameter" forKey:@"error"];
+                        } else {
+                            handledAsynchronously = YES;
+                            NSString *evCopy = [ev copy];
+                            [ctx retain];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NSMutableDictionary *resp = [NSMutableDictionary dictionary];
+                                BOOL ok = g_viewController ? [g_viewController triggerBehaviourEventNamed:evCopy] : NO;
+                                [resp setObject:(ok ? @"ok" : @"failed") forKey:@"status"];
+                                if (!ok) [resp setObject:@"unknown_event" forKey:@"error"];
+                                if (g_viewController) [resp setObject:[g_viewController getBehaviourStatus] forKey:@"behaviour"];
+                                [evCopy release];
                                 NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
                                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                                     SafeSendAndClose(ctx, data);
