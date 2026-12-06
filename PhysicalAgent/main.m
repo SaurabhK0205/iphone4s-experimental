@@ -3657,14 +3657,18 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [self stopWakeListener];
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setActive:NO error:nil];
-    [session setCategory:AVAudioSessionCategoryPlayback error:nil];
+    [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
+    UInt32 defaultToSpeaker = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(defaultToSpeaker), &defaultToSpeaker);
+    UInt32 mixWithOthers = 1;
+    AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(mixWithOthers), &mixWithOthers);
     [session setActive:YES error:nil];
 
     NSError *audioErr = nil;
     NSURL *url = [NSURL fileURLWithPath:path];
     _audioPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&audioErr];
     if (audioErr || !_audioPlayer) {
+        NSLog(@"[TTS] AVAudioPlayer init failed for %@: %@", [path lastPathComponent], audioErr);
         if (_audioPlayer) {
             [_audioPlayer release];
             _audioPlayer = nil;
@@ -3678,6 +3682,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _audioPlayer.meteringEnabled = YES;
     [_audioPlayer prepareToPlay];
     BOOL started = [_audioPlayer play];
+    NSLog(@"[TTS] play %@ started=%d duration=%.2fs", [path lastPathComponent], started, _audioPlayer.duration);
     if (started) {
         [self setSpeaking:YES];
         [self setStatusTitle:@"AGENT SPEAKING //" subtitle:[path lastPathComponent]];
