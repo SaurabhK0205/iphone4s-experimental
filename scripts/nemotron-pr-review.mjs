@@ -97,12 +97,6 @@ const providers = [
       name: 'NVIDIA NIM',
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
-      model: 'deepseek-ai/deepseek-v4.1-flash',
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
     },
   ] : []),
