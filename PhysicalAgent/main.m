@@ -5229,6 +5229,8 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         }
 
         NSString *ttsB64 = [json objectForKey:@"tts_audio_b64"];
+        NSString *ttsProvider = [json objectForKey:@"tts_provider"];
+        if (![ttsProvider isKindOfClass:[NSString class]]) ttsProvider = @"";
         if ([ttsB64 isKindOfClass:[NSString class]] && [ttsB64 length] > 0) {
             NSUInteger targetGen = _edgeSessionGen;
             NSUInteger targetSeq = ++_edgeTtsSeq;
@@ -5261,6 +5263,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                 });
             });
         } else if (!willInspectCapture) {
+            NSLog(@"[TTS] Empty tts_audio_b64 from edge (provider=%@); playing chirp fallback", ttsProvider);
             [self setSpeaking:YES];
             [self playSoundNamed:@"chirp"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
