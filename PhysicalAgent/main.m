@@ -4857,7 +4857,19 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     [img drawInRect:CGRectMake(0, 0, target.width, target.height)];
     UIImage *scaled = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    return scaled ? UIImageJPEGRepresentation(scaled, 0.68f) : nil;
+    NSData *jpeg = scaled ? UIImageJPEGRepresentation(scaled, 0.68f) : nil;
+    CGSize outputSize = target;
+    while (jpeg && [jpeg length] > 512 * 1024 && outputSize.width > 160.0f && outputSize.height > 160.0f) {
+        outputSize = CGSizeMake(floorf(outputSize.width * 0.8f), floorf(outputSize.height * 0.8f));
+        UIGraphicsBeginImageContextWithOptions(outputSize, YES, 1.0f);
+        [scaled drawInRect:CGRectMake(0, 0, outputSize.width, outputSize.height)];
+        UIImage *smaller = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        if (!smaller) break;
+        scaled = smaller;
+        jpeg = UIImageJPEGRepresentation(scaled, 0.68f);
+    }
+    return (jpeg && [jpeg length] <= 512 * 1024) ? jpeg : nil;
 }
 
 - (void)dispatchCapturedImagesForInspection:(NSDictionary *)camPaths
