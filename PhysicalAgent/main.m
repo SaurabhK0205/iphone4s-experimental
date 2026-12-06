@@ -2208,7 +2208,7 @@ static volatile int32_t s_activeProximityGen = 0;
     _reactionTimer = nil;
     if (_powerState != MonolithPowerStateActive) return;
     if (CACurrentMediaTime() < _sulkingUntil) {
-        [self setExpression:(_localAnnoyance >= 65.0f ? @"annoyed" : @"skeptical")];
+        [self setExpression:(_localAnnoyance >= 65.0f ? @"annoyed" : @"skeptic")];
     } else {
         [self setExpression:@"neutral"];
     }
@@ -3673,7 +3673,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
         });
     } else if (_recentShakeCount == 2 || _localAnnoyance >= 40.0f) {
-        [self setExpression:@"skeptical" duration:0.16];
+        [self setExpression:@"skeptic" duration:0.16];
         [self setStatusTitle:@"MOTION JOLT //" subtitle:@"Could you not?"];
     } else {
         [self setExpression:@"confused" duration:0.15];
@@ -3730,14 +3730,15 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 }
 
 - (void)triggerProactiveCuriosityGlance {
-    if (_powerState != MonolithPowerStateActive || _isPanning || _isSpeaking || (_reactionTimer && [_reactionTimer isValid])) {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_powerState != MonolithPowerStateActive || !_isForegroundActive || now < _sulkingUntil ||
+        _isPanning || _isSpeaking || (_reactionTimer && [_reactionTimer isValid])) {
         return;
     }
-    NSTimeInterval now = CACurrentMediaTime();
     _lastProactiveGlanceTime = now;
     _pendingProactiveResponse = YES;
 
-    [self setExpression:@"skeptical" duration:0.24];
+    [self setExpression:@"skeptic" duration:0.24];
     if (!_reducedMotion) {
         CGFloat gx = (arc4random_uniform(2) == 0) ? -0.55f : 0.55f;
         [self lookAtX:gx y:-0.15f duration:0.28];
@@ -3754,6 +3755,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSTimeInterval now = CACurrentMediaTime();
     if (now < _sulkingUntil) {
         return;
+    }
+    if ((!_reactionTimer || ![_reactionTimer isValid]) &&
+        ([_currentExpression isEqualToString:@"annoyed"] ||
+         [_currentExpression isEqualToString:@"angry"] ||
+         [_currentExpression isEqualToString:@"skeptic"])) {
+        [self revertToNeutral];
     }
 
     if (_pendingProactiveResponse && (now - _lastProactiveGlanceTime) >= 18.0) {
