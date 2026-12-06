@@ -335,15 +335,14 @@ function splitSpeechChunks(text, maxLen = 200) {
 
 function concatWavBuffers(wavBuffers) {
   if (!Array.isArray(wavBuffers) || wavBuffers.length === 0) return null;
-  if (wavBuffers.length === 1) return wavBuffers[0];
   const first = wavBuffers[0];
-  if (first.length <= 44) return null;
+  if (!first || first.length <= 44) return null;
 
   const pcmParts = [first.subarray(44)];
   let totalPcmLen = first.length - 44;
   for (let i = 1; i < wavBuffers.length; i++) {
     const buf = wavBuffers[i];
-    if (buf.length <= 44) continue;
+    if (!buf || buf.length <= 44) continue;
     const pcm = buf.subarray(44);
     pcmParts.push(pcm);
     totalPcmLen += pcm.length;
@@ -367,7 +366,7 @@ let groqOrpheusBlockedUntil = 0;
 async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
   if (!env.GROQ_API_KEY || Date.now() < groqOrpheusBlockedUntil) return null;
   const chunks = splitSpeechChunks(text, 200);
-  if (chunks.length === 0 || chunks.length > 3) return null;
+  if (chunks.length === 0 || chunks.length > 5) return null;
   try {
     const wavParts = [];
     let totalBytes = 0;
@@ -444,10 +443,10 @@ async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
 }
 
 async function synthesizeSpeechB64(env, text, speaker = "draco") {
-  if (typeof text !== "string" || !text.trim() || text.length > 500) {
+  if (typeof text !== "string" || !text.trim()) {
     return null;
   }
-  const clean = text.trim();
+  const clean = text.trim().slice(0, 750);
   const groqVoice = speaker === "daniel" ? "daniel" : "troy";
   const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);
   if (orpheus) return orpheus;
@@ -1656,4 +1655,5 @@ export {
   buildAbsenceQuipPrompt,
   matchesTarsWakePhrase,
   fetchWithBackoff,
+  concatWavBuffers,
 };
