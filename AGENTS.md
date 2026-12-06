@@ -79,10 +79,11 @@ Adapted from the production standards of `reeler` (`instagram-saved-reels`):
    - **Qodo PR-Agent**: Automated code review powered by Gemini via `.github/workflows/pr-agent.yml` and `.pr_agent.toml`.
    - **Gemini Code Auditor**: Production quality, anti-AI-slop, and hardware constraint review via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
    - **NVIDIA Nemotron 3 Ultra 550B Auditor**: Deep architectural, concurrency, and security reasoning via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
-3. **Addressing Review Findings**:
+3. **Addressing Review Findings (ZERO UNRESOLVED COMMENTS)**:
    - **NEVER merge while an automated review or re-check is running**.
-   - Review every finding: for valid issues, fix and push to the topic branch; for false positives, provide documented technical reasoning.
-   - All reviewer checks must be completed and passing before merge.
+   - **Zero Unresolved Comments Policy**: No PR may be merged until **every single comment and finding** from **all** AI reviewers (CodeRabbit, Sourcery, Cubic, Qodo, Gemini, NVIDIA Nemotron) has been addressed, no matter how big or small (high, medium, low, or nitpick).
+   - **Iterative Fix-Wait-Verify Loop**: After pushing fixes for review findings, ALWAYS wait for all reviewer checks and new comments on the new commit to finish appearing, inspect every new comment, and repeat the fix-and-wait loop until zero unresolved comments remain and all active reviewer checks pass.
+   - For genuine issues: fix in code and push to the topic branch; for false positives or intentional design choices: reply with documented technical reasoning and resolve the thread.
 4. **Zero AI Slop Rule**:
    - Strictly ban em-dash characters in code, documentation, strings, or commit messages. Use colons (:), standard hyphens (-), or parentheses instead.
    - Ban sycophantic praise, robot apologies, conversational filler, and generic boilerplate.
