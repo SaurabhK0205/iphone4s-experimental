@@ -4532,20 +4532,20 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setWakeListeningVisualState:NO levelDB:-60.0f];
             });
-            return;
-        }
+        } else {
+            // WakeAudioInputCallback re-enqueues inBuffer unconditionally after this method returns.
+            NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
 
-        NSData *wavData = NewWAVFromRing(_wakeRingBuffer, kWakeRingSamples, _wakeTriggerRingPos, captureSamples);
-
-        if (wavData && [wavData length] > 44) {
-            _wakeUtteranceInFlight = YES;
-            NSUInteger capturedGen = _wakeGen;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self handleCapturedWakeWAVData:wavData generation:capturedGen];
+            if (wavData && [wavData length] > 44) {
+                _wakeUtteranceInFlight = YES;
+                NSUInteger capturedGen = _wakeGen;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self handleCapturedWakeWAVData:wavData generation:capturedGen];
+                    [wavData release];
+                });
+            } else if (wavData) {
                 [wavData release];
-            });
-        } else if (wavData) {
-            [wavData release];
+            }
         }
     } else {
         [self updateWakeWaveformLevel:dbfs];
