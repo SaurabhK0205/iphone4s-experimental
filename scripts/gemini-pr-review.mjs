@@ -255,7 +255,7 @@ async function runReview() {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(120000),
+        signal: AbortSignal.timeout(240000),
         body: JSON.stringify({
           contents: [
             {
