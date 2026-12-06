@@ -138,7 +138,7 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
 function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
-  return /\b(?:tars|tarz|tares|tors|taurs|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
+  return /\b(?:tars|tarz|tares|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
     /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized);
 }
 
@@ -466,13 +466,15 @@ async function fetchWithBackoff(url, options, maxAttempts = 2) {
   throw lastErr || new Error("Upstream fetch failed");
 }
 
-async function transcribeWithGroq(audioBytes, apiKey) {
+async function transcribeWithGroq(audioBytes, apiKey, options = {}) {
   const form = new FormData();
   const blob = new Blob([audioBytes], { type: "audio/wav" });
   form.append("file", blob, "audio.wav");
   form.append("model", "whisper-large-v3-turbo");
-  form.append("language", "en");
-  form.append("prompt", "TARS, Hey TARS, Hi TARS, Oh TARS, Stupid TARS, T.A.R.S.");
+  if (options.wakeCheck === true) {
+    form.append("language", "en");
+    form.append("prompt", "TARS, Hey TARS, Hi TARS, Oh TARS, Stupid TARS, T.A.R.S.");
+  }
   form.append("response_format", "json");
 
   const resp = await fetchWithBackoff("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -507,10 +509,10 @@ async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
   return res.text.trim();
 }
 
-async function transcribeAudioCascade(audioBytes, env) {
+async function transcribeAudioCascade(audioBytes, env, options = {}) {
   const stages = [];
   if (env.GROQ_API_KEY) {
-    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY));
+    stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY, options));
   }
   if (env.AI) {
     stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo"));
@@ -1056,6 +1058,7 @@ export class TarsSession extends DurableObject {
           memories_count: memories.length,
           preferences_count: Object.keys(preferences).length,
           history_length: Array.isArray(history) ? history.length : 0,
+          wake_check_supported: true,
         })
       );
       return;
@@ -1238,36 +1241,38 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "turn") {
-      try {
-        const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-        let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
-        const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
-        const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
-        const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
+      const runTurn = async () => {
+        try {
+          const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
+          let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
+          const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
+          const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
+          const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
+          const wakeCheck = msg.wake_check === true;
 
-        if (audioB64.length > MAX_AUDIO_B64_CHARS) {
-          ws.send(JSON.stringify({ type: "error", error: "audio_too_large" }));
-          return;
-        }
-        if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
-          ws.send(JSON.stringify({ type: "error", error: "image_too_large" }));
-          return;
-        }
+          if (audioB64.length > MAX_AUDIO_B64_CHARS) {
+            ws.send(JSON.stringify({ type: "error", error: "audio_too_large" }));
+            return;
+          }
+          if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
+            ws.send(JSON.stringify({ type: "error", error: "image_too_large" }));
+            return;
+          }
 
-        if (!transcript && audioB64) {
-          const audioBytes = base64ToUint8Array(audioB64);
-          transcript = await transcribeAudioCascade(audioBytes, this.env);
-        }
+          if (!transcript && audioB64) {
+            const audioBytes = base64ToUint8Array(audioB64);
+            transcript = await transcribeAudioCascade(audioBytes, this.env, { wakeCheck });
+          }
 
-        if (!transcript) {
-          ws.send(JSON.stringify({ type: "error", error: "empty_transcript" }));
-          return;
-        }
+          if (wakeCheck && !matchesTarsWakePhrase(transcript)) {
+            ws.send(JSON.stringify({ type: "wake_ignored", transcript: transcript || "" }));
+            return;
+          }
 
-        if (msg.wake_check === true && !matchesTarsWakePhrase(transcript)) {
-          ws.send(JSON.stringify({ type: "wake_ignored", transcript }));
-          return;
-        }
+          if (!transcript) {
+            ws.send(JSON.stringify({ type: "error", error: "empty_transcript" }));
+            return;
+          }
 
         const nowMs = Date.now();
         const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
@@ -1405,6 +1410,8 @@ export class TarsSession extends DurableObject {
           })
         );
       }
+      };
+      this._turnQueue = (this._turnQueue || Promise.resolve()).then(runTurn, runTurn);
       return;
     }
 

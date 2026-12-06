@@ -1256,7 +1256,11 @@ static volatile int32_t s_activeProximityGen = 0;
     NSUInteger _wakeSpeechSampleCount;
     NSTimeInterval _wakeLastVoiceTime;
     NSTimer *_wakeRestartTimer;
+    NSTimer *_wakeResponseTimer;
     NSUInteger _wakeGen;
+    pthread_mutex_t _wakeLock;
+    BOOL _wakeLockInitialized;
+    BOOL _edgeWakeCheckSupported;
 }
 
 - (BOOL)startWakeListener;
@@ -1267,6 +1271,7 @@ static volatile int32_t s_activeProximityGen = 0;
 - (void)setWakeListenEnabled:(BOOL)enabled;
 - (BOOL)wakeListenEnabled;
 - (BOOL)wakeListeningActive;
+- (void)clearWakeInFlight;
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision;
@@ -1613,6 +1618,11 @@ static volatile int32_t s_activeProximityGen = 0;
     _wakeQueue = NULL;
     _wakeRingBuffer = NULL;
     _wakeGen = 0;
+    _edgeWakeCheckSupported = NO;
+    if (!_wakeLockInitialized) {
+        pthread_mutex_init(&_wakeLock, NULL);
+        _wakeLockInitialized = YES;
+    }
     if (_activeCamera) {
         [_activeCamera release];
         _activeCamera = nil;
@@ -1783,6 +1793,7 @@ static volatile int32_t s_activeProximityGen = 0;
     if (!_standbyWatchdogTimer) {
         _standbyWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(checkStandbyWatchdog:) userInfo:nil repeats:YES];
     }
+    [self scheduleWakeListenerRestart:0.8];
     if (_motionManager && [_motionManager isAccelerometerAvailable] && ![_motionManager isAccelerometerActive]) {
         if (!_motionQueue) {
             _motionQueue = [[NSOperationQueue alloc] init];
@@ -2842,11 +2853,13 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     AVAudioSession *audioSession = [AVAudioSession sharedInstance];
     NSError *categoryErr = nil;
     if (![audioSession setCategory:AVAudioSessionCategoryPlayAndRecord error:&categoryErr]) {
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, categoryErr ? categoryErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-1 userInfo:nil]);
         return;
     }
     NSError *activeErr = nil;
     if (![audioSession setActive:YES error:&activeErr]) {
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, activeErr ? activeErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-2 userInfo:nil]);
         return;
     }
@@ -2872,6 +2885,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             _audioRecorder = nil;
         }
         [audioSession setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, recorderErr ? recorderErr : [NSError errorWithDomain:@"DeskCompanionAudio" code:-3 userInfo:nil]);
         return;
     }
@@ -2897,6 +2911,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             }
         }
         [audioSession setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        [self scheduleWakeListenerRestart:0.8];
         if (completion) completion(nil, 0, [NSError errorWithDomain:@"DeskCompanionAudio" code:-4 userInfo:nil]);
         return;
     }
@@ -3034,9 +3049,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 }
 
 - (void)handleAudioInterruption:(NSNotification *)notification {
-    @synchronized(self) {
-        NSNumber *interruptionType = [notification.userInfo objectForKey:AVAudioSessionInterruptionTypeKey];
-        if ([interruptionType unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan) {
+    NSNumber *interruptionType = [notification.userInfo objectForKey:AVAudioSessionInterruptionTypeKey];
+    NSUInteger typeVal = [interruptionType unsignedIntegerValue];
+    if (typeVal == AVAudioSessionInterruptionTypeBegan) {
+        [self stopWakeListener];
+        @synchronized(self) {
             if (_isRecording) {
                 if (_audioRecorder && [_audioRecorder isRecording]) {
                     [_audioRecorder stop];
@@ -3045,6 +3062,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
                 [self abortRecordingWithError:intErr];
             }
         }
+    } else if (typeVal == AVAudioSessionInterruptionTypeEnded) {
+        [self scheduleWakeListenerRestart:0.8];
     }
 }
 
@@ -3643,6 +3662,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [_audioPlayer release];
             _audioPlayer = nil;
         }
+        [self scheduleWakeListenerRestart:0.8];
         return NO;
     }
 
@@ -3660,6 +3680,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
                                                         selector:@selector(updateAudioMeters:)
                                                         userInfo:nil
                                                          repeats:YES];
+    } else {
+        _audioPlayer.delegate = nil;
+        [_audioPlayer release];
+        _audioPlayer = nil;
+        [self scheduleWakeListenerRestart:0.8];
     }
     return started;
 }
@@ -4343,11 +4368,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 #define kWakeSampleRate 16000
 #define kWakeBufSamples 1600
 #define kWakeNumQueueBufs 3
-#define kWakeRingSamples 56000
+#define kWakeRingSamples 80000
 #define kWakePreRollSamples 6400
 #define kWakeMaxUtteranceSamples 72000
 #define kWakeSpeechThresholdDB -32.0f
 #define kWakeSilenceTimeoutSec 0.9
+#define kWakeResponseTimeoutSec 12.0
 
 static void WakeAudioInputCallback(void *inUserData,
                                    AudioQueueRef inAQ,
@@ -4355,19 +4381,21 @@ static void WakeAudioInputCallback(void *inUserData,
                                    const AudioTimeStamp *inStartTime,
                                    UInt32 inNumPackets,
                                    const AudioStreamPacketDescription *inPacketDesc) {
-    DeskCompanionViewController *vc = (DeskCompanionViewController *)inUserData;
-    if (!vc || !inBuffer || inBuffer->mAudioDataByteSize == 0) {
-        if (vc && vc->_wakeListeningActive && inAQ && inBuffer) {
+    @autoreleasepool {
+        DeskCompanionViewController *vc = (DeskCompanionViewController *)inUserData;
+        if (!vc || !inBuffer || inBuffer->mAudioDataByteSize == 0) {
+            if (vc && [vc wakeListeningActive] && inAQ && inBuffer) {
+                AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+            }
+            return;
+        }
+        NSUInteger sampleCount = (NSUInteger)(inBuffer->mAudioDataByteSize / sizeof(int16_t));
+        if (sampleCount > 0) {
+            [vc onWakeAudioSamples:(const int16_t *)inBuffer->mAudioData count:sampleCount];
+        }
+        if ([vc wakeListeningActive]) {
             AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
         }
-        return;
-    }
-    NSUInteger sampleCount = (NSUInteger)(inBuffer->mAudioDataByteSize / sizeof(int16_t));
-    if (sampleCount > 0) {
-        [vc onWakeAudioSamples:(const int16_t *)inBuffer->mAudioData count:sampleCount];
-    }
-    if (vc->_wakeListeningActive) {
-        AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
     }
 }
 
@@ -4410,7 +4438,16 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
-    if (!_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight || count == 0) return;
+    if (count == 0) return;
+
+    NSData *wavToDispatch = nil;
+    NSUInteger capturedGen = 0;
+
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    if (!_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) {
+        if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+        return;
+    }
 
     double sumSq = 0.0;
     for (NSUInteger i = 0; i < count; i++) {
@@ -4431,11 +4468,12 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         if (dbfs >= kWakeSpeechThresholdDB) {
             _wakeSpeechActive = YES;
             _wakeLastVoiceTime = now;
-            NSUInteger preRoll = MIN(_wakeRingFilled, (NSUInteger)(kWakePreRollSamples + count));
+            NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
             _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
             _wakeSpeechSampleCount = preRoll;
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS)", dbfs);
         }
+        if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
         return;
     }
 
@@ -4455,24 +4493,53 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 
         if (wavData && [wavData length] > 44) {
             _wakeUtteranceInFlight = YES;
-            NSUInteger capturedGen = _wakeGen;
-            NSData *retainedWav = [wavData retain];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self handleCapturedWakeWAVData:retainedWav generation:capturedGen];
-                [retainedWav release];
-            });
+            capturedGen = _wakeGen;
+            wavToDispatch = [wavData retain];
         }
+    }
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
+    if (wavToDispatch) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self handleCapturedWakeWAVData:wavToDispatch generation:capturedGen];
+            [wavToDispatch release];
+        });
     }
 }
 
+- (void)clearWakeInFlight {
+    if (_wakeResponseTimer) {
+        [_wakeResponseTimer invalidate];
+        _wakeResponseTimer = nil;
+    }
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    _wakeUtteranceInFlight = NO;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+}
+
+- (void)onWakeResponseTimeout:(NSTimer *)timer {
+    _wakeResponseTimer = nil;
+    NSLog(@"[Wake] Response timeout; resetting listener");
+    [self clearWakeInFlight];
+    [self scheduleWakeListenerRestart:0.4];
+}
+
 - (void)handleCapturedWakeWAVData:(NSData *)wavData generation:(NSUInteger)gen {
-    if (gen != _wakeGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording) {
-        _wakeUtteranceInFlight = NO;
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    NSUInteger curGen = _wakeGen;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
+    if (gen != curGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording || !_edgeWakeCheckSupported) {
+        [self clearWakeInFlight];
         return;
     }
 
     [self stopWakeListener];
+
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeUtteranceInFlight = YES;
+    NSUInteger sendWakeGen = _wakeGen;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
         _statusSubtitleLabel.text = @"Checking wake phrase...";
@@ -4486,7 +4553,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [wavCopy release];
         if (!b64 || [b64 length] == 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                self->_wakeUtteranceInFlight = NO;
+                [self clearWakeInFlight];
                 [self scheduleWakeListenerRestart:0.4];
             });
             return;
@@ -4498,19 +4565,42 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
             @"include_tts": @(YES)
         };
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
-                [targetClient sendJSON:payload];
+            if (self->_wakeLockInitialized) pthread_mutex_lock(&self->_wakeLock);
+            NSUInteger latestWakeGen = self->_wakeGen;
+            if (self->_wakeLockInitialized) pthread_mutex_unlock(&self->_wakeLock);
+
+            BOOL valid = (targetGen == self->_edgeSessionGen &&
+                          targetClient == self->_edgeClient &&
+                          targetClient.isConnected &&
+                          self->_wakeListenEnabled &&
+                          self->_edgeWakeCheckSupported &&
+                          sendWakeGen == latestWakeGen);
+            if (valid && [targetClient sendJSON:payload]) {
+                if (self->_wakeResponseTimer) {
+                    [self->_wakeResponseTimer invalidate];
+                    self->_wakeResponseTimer = nil;
+                }
+                self->_wakeResponseTimer = [NSTimer scheduledTimerWithTimeInterval:kWakeResponseTimeoutSec
+                                                                           target:self
+                                                                         selector:@selector(onWakeResponseTimeout:)
+                                                                         userInfo:nil
+                                                                          repeats:NO];
             } else {
-                self->_wakeUtteranceInFlight = NO;
+                [self clearWakeInFlight];
+                [self scheduleWakeListenerRestart:0.5];
             }
         });
     });
 }
 
 - (BOOL)startWakeListener {
-    if (!_wakeListenEnabled || _wakeListeningActive || _isRecording) return NO;
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    BOOL alreadyActiveOrInFlight = (_wakeListeningActive || _wakeUtteranceInFlight);
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
+    if (!_wakeListenEnabled || alreadyActiveOrInFlight || _isRecording) return NO;
     if (_audioPlayer && [_audioPlayer isPlaying]) return NO;
-    if (!_edgeClient || !_edgeClient.isConnected) return NO;
+    if (!_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported) return NO;
     if (_powerState == MonolithPowerStateObsidianStandby) return NO;
 
     if (_wakeRestartTimer) {
@@ -4518,16 +4608,21 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         _wakeRestartTimer = nil;
     }
 
+    // _wakeRingBuffer stays allocated across restarts and is freed in dealloc.
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     if (!_wakeRingBuffer) {
         _wakeRingBuffer = (int16_t *)calloc(kWakeRingSamples, sizeof(int16_t));
-        if (!_wakeRingBuffer) return NO;
+        if (!_wakeRingBuffer) {
+            if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+            return NO;
+        }
     }
     _wakeRingWritePos = 0;
     _wakeRingFilled = 0;
     _wakeTriggerRingPos = 0;
     _wakeSpeechSampleCount = 0;
     _wakeSpeechActive = NO;
-    _wakeUtteranceInFlight = NO;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
@@ -4552,21 +4647,27 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     if (st != noErr || !_wakeQueue) {
         NSLog(@"[Wake] AudioQueueNewInput failed: %d", (int)st);
         _wakeQueue = NULL;
+        [self scheduleWakeListenerRestart:1.0];
         return NO;
     }
 
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeGen++;
     _wakeListeningActive = YES;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
     UInt32 bufBytes = kWakeBufSamples * sizeof(int16_t);
     for (int i = 0; i < kWakeNumQueueBufs; i++) {
         st = AudioQueueAllocateBuffer(_wakeQueue, bufBytes, &_wakeQueueBuffers[i]);
         if (st != noErr) {
             [self stopWakeListener];
+            [self scheduleWakeListenerRestart:1.0];
             return NO;
         }
         st = AudioQueueEnqueueBuffer(_wakeQueue, _wakeQueueBuffers[i], 0, NULL);
         if (st != noErr) {
             [self stopWakeListener];
+            [self scheduleWakeListenerRestart:1.0];
             return NO;
         }
     }
@@ -4575,6 +4676,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     if (st != noErr) {
         NSLog(@"[Wake] AudioQueueStart failed: %d", (int)st);
         [self stopWakeListener];
+        [self scheduleWakeListenerRestart:1.0];
         return NO;
     }
     NSLog(@"[Wake] Hands-free listener active (16kHz mono AudioQueue)");
@@ -4586,10 +4688,13 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeRestartTimer invalidate];
         _wakeRestartTimer = nil;
     }
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
     _wakeListeningActive = NO;
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
     _wakeGen++;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
     if (_wakeQueue) {
         AudioQueueStop(_wakeQueue, true);
         AudioQueueDispose(_wakeQueue, true);
@@ -4605,7 +4710,11 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeRestartTimer invalidate];
         _wakeRestartTimer = nil;
     }
-    if (!_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _powerState == MonolithPowerStateObsidianStandby) {
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    BOOL inFlight = _wakeUtteranceInFlight;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+
+    if (!_wakeListenEnabled || inFlight || !_edgeClient || !_edgeClient.isConnected || !_edgeWakeCheckSupported || _powerState == MonolithPowerStateObsidianStandby) {
         return;
     }
     NSTimeInterval clamped = (delay < 0.1) ? 0.1 : delay;
@@ -4635,20 +4744,25 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
 }
 
 - (BOOL)wakeListeningActive {
-    return _wakeListeningActive;
+    if (_wakeLockInitialized) pthread_mutex_lock(&_wakeLock);
+    BOOL active = _wakeListeningActive;
+    if (_wakeLockInitialized) pthread_mutex_unlock(&_wakeLock);
+    return active;
 }
 
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
     if (client != _edgeClient) return;
+    _edgeWakeCheckSupported = NO;
     NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
     if (_statusTitleLabel) {
         _statusTitleLabel.text = @"EDGE MONOLITH // ONLINE";
     }
-    [self scheduleWakeListenerRestart:0.6];
 }
 
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
     if (client != _edgeClient) return;
+    _edgeWakeCheckSupported = NO;
+    [self clearWakeInFlight];
     [self stopWakeListener];
     NSLog(@"[EdgeWS] Disconnected: %@", [error localizedDescription]);
     if (_statusTitleLabel) {
@@ -4664,15 +4778,20 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     if ([msgType isEqualToString:@"welcome"] ||
         [msgType isEqualToString:@"identity_state"] ||
         [msgType isEqualToString:@"personality_updated"]) {
+        if ([msgType isEqualToString:@"welcome"]) {
+            _edgeWakeCheckSupported = [[json objectForKey:@"wake_check_supported"] boolValue];
+            if (_edgeWakeCheckSupported) {
+                [self scheduleWakeListenerRestart:0.5];
+            }
+        }
         [self updateCachedIdentityFromPayload:json];
         NSLog(@"[EdgeWS] Identity state synced (%@)", msgType);
         return;
     }
 
     if ([msgType isEqualToString:@"wake_ignored"]) {
-        _wakeUtteranceInFlight = NO;
-        NSString *ignoredTranscript = [json objectForKey:@"transcript"];
-        NSLog(@"[Wake] Ignored non-wake speech: %@", ignoredTranscript);
+        [self clearWakeInFlight];
+        NSLog(@"[Wake] Ignored non-wake speech");
         if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
             _statusSubtitleLabel.text = @"Desk companion active";
         }
@@ -4681,7 +4800,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     }
 
     if ([msgType isEqualToString:@"error"]) {
-        _wakeUtteranceInFlight = NO;
+        [self clearWakeInFlight];
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
         if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
@@ -4693,7 +4812,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     }
 
     if ([msgType isEqualToString:@"action"]) {
-        _wakeUtteranceInFlight = NO;
+        [self clearWakeInFlight];
         [self updateCachedIdentityFromPayload:json];
         NSDictionary *action = [json objectForKey:@"action"];
         if (![action isKindOfClass:[NSDictionary class]]) return;
@@ -4936,9 +5055,17 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     _observersAdded = NO;
     [self stopProximityMonitor];
     [self stopWakeListener];
+    if (_wakeResponseTimer) {
+        [_wakeResponseTimer invalidate];
+        _wakeResponseTimer = nil;
+    }
     if (_wakeRingBuffer) {
         free(_wakeRingBuffer);
         _wakeRingBuffer = NULL;
+    }
+    if (_wakeLockInitialized) {
+        pthread_mutex_destroy(&_wakeLock);
+        _wakeLockInitialized = NO;
     }
 
     if (_micMeterTimer) {
@@ -5732,6 +5859,14 @@ static void *SocketServerThread(void *arg) {
                             });
                         }
                     } else if ([command isEqualToString:@"wake_listen"]) {
+                        BOOL hasConfiguredToken = (configuredToken && [configuredToken length] > 0);
+                        if (!hasConfiguredToken && !isLoopback) {
+                            NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for wake_listen"};
+                            NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                            SafeSendAndClose(ctx, errData);
+                            [ctx release];
+                            return;
+                        }
                         id enObj = [cmdDict objectForKey:@"enabled"];
                         handledAsynchronously = YES;
                         [enObj retain];
