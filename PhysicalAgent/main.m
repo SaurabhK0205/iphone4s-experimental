@@ -4577,6 +4577,13 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         }
         if (!_isSpeaking && !_isRecording) {
             BOOL connected = (_edgeClient && _edgeClient.isConnected);
+            if (_statusDot) {
+                UIColor *idleColor = connected
+                    ? [UIColor colorWithRed:0.15f green:0.90f blue:0.45f alpha:1.0f]
+                    : [UIColor colorWithRed:0.35f green:0.42f blue:0.50f alpha:1.0f];
+                _statusDot.backgroundColor = idleColor;
+                _statusDot.layer.shadowColor = idleColor.CGColor;
+            }
             if (_statusTitleLabel) {
                 _statusTitleLabel.text = connected
                     ? (_wakeListeningActive ? @"EDGE MONOLITH // ARMED" : @"EDGE MONOLITH // ONLINE")
@@ -4605,6 +4612,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
     _wakeResponseTimer = nil;
     NSLog(@"[Wake] Response timeout; resetting listener");
     [self clearWakeInFlight];
+    [self setWakeListeningVisualState:NO levelDB:-60.0f];
     [self scheduleWakeListenerRestart:0.4];
 }
 
@@ -4821,6 +4829,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [self startWakeListener];
     } else {
         [self stopWakeListener];
+        [self setWakeListeningVisualState:NO levelDB:-60.0f];
     }
 }
 
@@ -4886,6 +4895,7 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [self clearWakeInFlight];
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
+        [self setWakeListeningVisualState:NO levelDB:-60.0f];
         if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
             _statusSubtitleLabel.text = [NSString stringWithFormat:@"Edge error: %@", errCode];
         }
@@ -5142,13 +5152,18 @@ static NSData *BuildWAVFromRing(const int16_t *ring,
         [_wakeResponseTimer invalidate];
         _wakeResponseTimer = nil;
     }
-    if (_wakeRingBuffer) {
-        free(_wakeRingBuffer);
-        _wakeRingBuffer = NULL;
-    }
     if (_wakeLockInitialized) {
+        pthread_mutex_lock(&_wakeLock);
+        if (_wakeRingBuffer) {
+            free(_wakeRingBuffer);
+            _wakeRingBuffer = NULL;
+        }
+        pthread_mutex_unlock(&_wakeLock);
         pthread_mutex_destroy(&_wakeLock);
         _wakeLockInitialized = NO;
+    } else if (_wakeRingBuffer) {
+        free(_wakeRingBuffer);
+        _wakeRingBuffer = NULL;
     }
 
     if (_micMeterTimer) {

@@ -139,9 +139,7 @@ function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
   return /\b(?:tars|tarz|tares|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
-    /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized) ||
-    /^haters[,!.?]*$/i.test(normalized) ||
-    /^(?:hey|hi|oh|yo),?\s+(?:dogs|stars|tors|taurs|chaps)[,!.?]*$/i.test(normalized);
+    /\b(?:hey|hi|oh|yo|stupid)\s+tar\b/i.test(normalized);
 }
 
 function jsonResponse(payload, status = 200) {
@@ -497,12 +495,17 @@ async function transcribeWithGroq(audioBytes, apiKey, options = {}) {
   return data.text.trim();
 }
 
-async function transcribeWithCloudflareModel(audioBytes, aiBinding, model) {
+async function transcribeWithCloudflareModel(audioBytes, aiBinding, model, options = {}) {
   if (!aiBinding) {
     throw new Error("Workers AI binding unavailable");
   }
   const payload = model === "@cf/openai/whisper-large-v3-turbo"
-    ? { audio: uint8ArrayToBase64(audioBytes) }
+    ? {
+        audio: uint8ArrayToBase64(audioBytes),
+        ...(options.wakeCheck === true
+          ? { language: "en", initial_prompt: "TARS, Hey TARS, Hi TARS, Oh TARS, Stupid TARS, T.A.R.S." }
+          : {}),
+      }
     : { audio: Array.from(audioBytes) };
   const res = await aiBinding.run(model, payload);
   if (!res || typeof res.text !== "string") {
@@ -517,8 +520,8 @@ async function transcribeAudioCascade(audioBytes, env, options = {}) {
     stages.push(() => transcribeWithGroq(audioBytes, env.GROQ_API_KEY, options));
   }
   if (env.AI) {
-    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo"));
-    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper"));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper-large-v3-turbo", options));
+    stages.push(() => transcribeWithCloudflareModel(audioBytes, env.AI, "@cf/openai/whisper", options));
   }
   let lastErr = null;
   for (const runStage of stages) {
