@@ -103,3 +103,35 @@ test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () 
   assert.ok(!prompt.includes("\u2014"));
   assert.ok(!prompt.includes("\u2013"));
 });
+
+test("synthesizeSpeechB64 cascades to Cloudflare aura-2-en and aura-1 when Orpheus is unavailable", async () => {
+  const calls = [];
+  const fakeEnv = {
+    AI: {
+      async run(model, input) {
+        calls.push({ model, input });
+        if (model === "@cf/deepgram/aura-2-en") return null;
+        return new Uint8Array([0xff, 0xf3, 0x64, 0xc4]);
+      },
+    },
+  };
+  const res = await edge.synthesizeSpeechB64(fakeEnv, "Systems online.", "draco");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].model, "@cf/deepgram/aura-2-en");
+  assert.equal(calls[0].input.speaker, "draco");
+  assert.equal(calls[1].model, "@cf/deepgram/aura-1");
+  assert.equal(res.format, "mp3");
+  assert.equal(res.provider, "@cf/deepgram/aura-1");
+  assert.ok(res.audio_b64.length > 0);
+});
+
+test("splitSpeechChunks splits long text at sentence boundaries within 200 chars", () => {
+  const longText =
+    "First sentence is short and punchy. Second sentence is also quite concise for TARS. " +
+    "Third sentence adds enough extra detail to push the combined character length well past two hundred characters so it must split cleanly into two chunks.";
+  const chunks = edge.splitSpeechChunks(longText, 200);
+  assert.ok(chunks.length >= 2);
+  for (const c of chunks) {
+    assert.ok(c.length <= 200);
+  }
+});
