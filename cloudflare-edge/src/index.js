@@ -603,7 +603,7 @@ async function thinkGroq(env, systemPrompt, history, transcript, frontImageB64, 
       temperature: 0.6,
       max_tokens: 320,
     };
-    if (!hasVision) {
+    if (!hasVision && !model.startsWith("qwen/")) {
       body.response_format = { type: "json_object" };
     }
     try {
