@@ -135,6 +135,12 @@ function selectRelevantMemories(memories, queryText, limit = 4) {
   return scored.slice(0, limit).map((item) => item.m);
 }
 
+function matchesTarsWakePhrase(transcript) {
+  const normalized = String(transcript || "").trim();
+  if (!normalized) return false;
+  return /\b(?:tars|tarz|tares|tar's|t\.a\.r\.s)\b/i.test(normalized);
+}
+
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
     status,
@@ -1255,6 +1261,11 @@ export class TarsSession extends DurableObject {
           return;
         }
 
+        if (msg.wake_check === true && !matchesTarsWakePhrase(transcript)) {
+          ws.send(JSON.stringify({ type: "wake_ignored", transcript }));
+          return;
+        }
+
         const nowMs = Date.now();
         const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
         const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
@@ -1504,4 +1515,5 @@ export {
   synthesizeSpeechB64,
   kvKeyForSession,
   buildAbsenceQuipPrompt,
+  matchesTarsWakePhrase,
 };

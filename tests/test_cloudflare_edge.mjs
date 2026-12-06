@@ -168,3 +168,33 @@ test("buildAbsenceQuipPrompt includes time-of-day, handles null hour, and adds c
   assert.match(noHour, /today/);
   assert.doesNotMatch(noHour, /late at night/);
 });
+
+test("matchesTarsWakePhrase accepts natural TARS address variants and rejects unrelated speech", () => {
+  const accepted = [
+    "TARS",
+    "hey tars",
+    "hi tars",
+    "oh tars",
+    "oh my god tars",
+    "stupid tars",
+    "Hey, T.A.R.S., what time is it?",
+    "tar's humor setting",
+    "tares check status",
+    "tarz",
+  ];
+  for (const phrase of accepted) {
+    assert.equal(edge.matchesTarsWakePhrase(phrase), true, `Expected wake match for: ${phrase}`);
+  }
+
+  const rejected = [
+    "",
+    "   ",
+    "pass me the water",
+    "counting stars tonight",
+    "tarsal bone",
+    "hello there",
+  ];
+  for (const phrase of rejected) {
+    assert.equal(edge.matchesTarsWakePhrase(phrase), false, `Expected no wake match for: ${phrase}`);
+  }
+});
