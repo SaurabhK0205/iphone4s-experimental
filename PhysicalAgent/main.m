@@ -1217,7 +1217,9 @@ static volatile int32_t s_activeProximityGen = 0;
     // Persistent Identity Offline Cache
     NSDictionary *_cachedPersonality;
     NSDictionary *_cachedMood;
+    NSDictionary *_cachedPreferences;
     NSTimeInterval _identitySyncedAt;
+    NSTimeInterval _lastPresenceQuipTime;
 
     // Step 2: Local Behaviour Engine (deterministic, offline-capable)
     float _localAnnoyance;
@@ -1242,6 +1244,7 @@ static volatile int32_t s_activeProximityGen = 0;
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision;
+- (BOOL)setEdgeVoiceSpeaker:(NSString *)speaker;
 - (void)disconnectEdge;
 - (BOOL)sendEdgeTurnText:(NSString *)text withVision:(BOOL)withVision camera:(NSString *)camera;
 - (NSDictionary *)getEdgeStatus;
@@ -1454,7 +1457,12 @@ static volatile int32_t s_activeProximityGen = 0;
     _statusSubtitleLabel.text = @"Awaiting multimodal input";
     [_thoughtCard addSubview:_statusSubtitleLabel];
 
+    UILongPressGestureRecognizer *hudVoiceCycle = [[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleHudVoiceLongPress:)] autorelease];
+    hudVoiceCycle.minimumPressDuration = 0.5;
+    [_thoughtCard addGestureRecognizer:hudVoiceCycle];
+
     UITapGestureRecognizer *hudVoiceTap = [[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleHudVoiceTap:)] autorelease];
+    [hudVoiceTap requireGestureRecognizerToFail:hudVoiceCycle];
     [_thoughtCard addGestureRecognizer:hudVoiceTap];
 
     // ========================================================
@@ -3314,6 +3322,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 }
 
 - (void)transitionToPowerState:(MonolithPowerState)newState reason:(NSString *)reason {
+    NSTimeInterval prevActivity = _lastActivityTime;
     if (_powerState == newState) return;
     MonolithPowerState prevState = _powerState;
     _powerState = newState;
@@ -3350,7 +3359,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         if (prevState == MonolithPowerStateObsidianStandby) {
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
             [self playSoundNamed:@"tock"];
+            _lastPresenceQuipTime = CACurrentMediaTime();
             [self emitEdgeEvent:@"absence_return" requestQuip:YES];
+        } else if (prevState == MonolithPowerStateAmbientIdle && (CACurrentMediaTime() - prevActivity) >= 180.0) {
+            NSTimeInterval now = CACurrentMediaTime();
+            if (_lastPresenceQuipTime == 0.0 || (now - _lastPresenceQuipTime) >= 300.0) {
+                _lastPresenceQuipTime = now;
+                [self emitEdgeEvent:@"absence_return" requestQuip:YES];
+            }
         }
         [self setExpression:@"neutral" duration:0.22];
         [self lookAtX:0.0f y:0.0f duration:0.20];
@@ -3915,10 +3931,12 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     NSDictionary *snap = _edgeClient ? [_edgeClient statusSnapshot] : nil;
     NSDictionary *persCopy = nil;
     NSDictionary *moodCopy = nil;
+    NSDictionary *prefCopy = nil;
     NSTimeInterval syncedAt = 0.0;
     @synchronized(self) {
         persCopy = _cachedPersonality ? [[_cachedPersonality copy] autorelease] : @{};
         moodCopy = _cachedMood ? [[_cachedMood copy] autorelease] : @{};
+        prefCopy = _cachedPreferences ? [[_cachedPreferences copy] autorelease] : @{};
         syncedAt = _identitySyncedAt;
     }
     return @{
@@ -3930,6 +3948,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         @"identity_cached": @([persCopy count] > 0),
         @"personality": persCopy,
         @"mood": moodCopy,
+        @"preferences": prefCopy,
         @"identity_synced_at": @(syncedAt),
         @"behaviour": [self getBehaviourStatus]
     };
@@ -3939,6 +3958,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (![payload isKindOfClass:[NSDictionary class]]) return;
     id pers = [payload objectForKey:@"personality"];
     id mood = [payload objectForKey:@"mood"];
+    id prefs = [payload objectForKey:@"preferences"];
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
 
     @synchronized(self) {
@@ -3953,11 +3973,17 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             _cachedMood = [mood copy];
             changed = YES;
         }
+        if ([prefs isKindOfClass:[NSDictionary class]]) {
+            [_cachedPreferences release];
+            _cachedPreferences = [prefs copy];
+            changed = YES;
+        }
         if (!changed) return;
 
         _identitySyncedAt = [[NSDate date] timeIntervalSince1970];
         if (_cachedPersonality) [snapshot setObject:_cachedPersonality forKey:@"personality"];
         if (_cachedMood) [snapshot setObject:_cachedMood forKey:@"mood"];
+        if (_cachedPreferences) [snapshot setObject:_cachedPreferences forKey:@"preferences"];
         [snapshot setObject:@(_identitySyncedAt) forKey:@"synced_at"];
     }
 
@@ -4159,6 +4185,33 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
     }
     return YES;
+}
+
+- (BOOL)setEdgeVoiceSpeaker:(NSString *)speaker {
+    if (![speaker isKindOfClass:[NSString class]] || [speaker length] == 0) return NO;
+    if (!_edgeClient || !_edgeClient.isConnected) return NO;
+    NSString *clean = [[speaker lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL ok = [_edgeClient sendJSON:@{ @"type": @"set_voice", @"speaker": clean }];
+    if (ok) {
+        [self setStatusTitle:@"VOICE ACCENT //" subtitle:[clean uppercaseString]];
+    }
+    return ok;
+}
+
+- (void)handleHudVoiceLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"tink"];
+    NSArray *accents = @[ @"draco", @"hyperion", @"troy", @"angus" ];
+    NSString *current = nil;
+    @synchronized(self) {
+        current = [_cachedPreferences objectForKey:@"voice_speaker"];
+    }
+    NSUInteger idx = current ? [accents indexOfObject:current] : NSNotFound;
+    NSString *next = (idx == NSNotFound) ? [accents objectAtIndex:0] : [accents objectAtIndex:((idx + 1) % [accents count])];
+    if (![self setEdgeVoiceSpeaker:next]) {
+        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+    }
 }
 
 - (void)handleHudVoiceTap:(UITapGestureRecognizer *)gesture {
@@ -4529,6 +4582,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _cachedPersonality = nil;
     [_cachedMood release];
     _cachedMood = nil;
+    [_cachedPreferences release];
+    _cachedPreferences = nil;
     [_clockTimer invalidate];
     [_blinkTimer invalidate];
     [_saccadeTimer invalidate];
@@ -5185,6 +5240,31 @@ static void *SocketServerThread(void *arg) {
                             if (g_viewController) [g_viewController disconnectEdge];
                         });
                         [response setObject:@"ok" forKey:@"status"];
+                    } else if ([command isEqualToString:@"edge_set_voice"]) {
+                        NSString *speaker = [cmdDict objectForKey:@"speaker"];
+                        if (!speaker || ![speaker isKindOfClass:[NSString class]] || [speaker length] == 0) {
+                            [response setObject:@"invalid_parameter" forKey:@"error"];
+                        } else {
+                            handledAsynchronously = YES;
+                            NSString *speakerCopy = [speaker copy];
+                            [ctx retain];
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NSMutableDictionary *resp = [NSMutableDictionary dictionary];
+                                if (g_viewController && [g_viewController setEdgeVoiceSpeaker:speakerCopy]) {
+                                    [resp setObject:@"ok" forKey:@"status"];
+                                    [resp setObject:speakerCopy forKey:@"speaker"];
+                                } else {
+                                    [resp setObject:@"failed" forKey:@"status"];
+                                    [resp setObject:@"edge_not_connected" forKey:@"error"];
+                                }
+                                [speakerCopy release];
+                                NSData *data = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+                                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                                    SafeSendAndClose(ctx, data);
+                                    [ctx release];
+                                });
+                            });
+                        }
                     } else if ([command isEqualToString:@"edge_status"]) {
                         handledAsynchronously = YES;
                         [ctx retain];
