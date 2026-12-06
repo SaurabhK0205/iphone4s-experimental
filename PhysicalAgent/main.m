@@ -1231,6 +1231,12 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimeInterval _lastEdgeQuipTime;
     BOOL _pendingProactiveResponse;
     NSTimer *_behaviourTickTimer;
+
+    // Step 4: Continuous VAD Voice Listening
+    BOOL _vadAutoStopEnabled;
+    BOOL _vadSpeechDetected;
+    NSTimeInterval _vadStartTime;
+    NSTimeInterval _vadLastSpeechTime;
 }
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token;
@@ -2233,6 +2239,13 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 
 - (void)handleSingleTap:(UITapGestureRecognizer *)gesture {
     [self registerUserActivityWithReason:@"screen_touch"];
+    if (_isRecording && _audioRecorder && [_audioRecorder isRecording]) {
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+        [self playSoundNamed:@"tink"];
+        _vadAutoStopEnabled = NO;
+        [_audioRecorder stop];
+        return;
+    }
     CGPoint pt = [gesture locationInView:self.view];
     CGFloat screenW = self.view.bounds.size.width;
     CGFloat screenH = self.view.bounds.size.height;
@@ -2717,6 +2730,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 // Microphone Perception: Record linear PCM 16kHz mono audio on iPhone 4S
 - (void)recordAudioDuration:(NSTimeInterval)duration completion:(void (^)(NSString *path, NSUInteger size, NSError *err))completion {
+    [self recordAudioWithMaxDuration:duration vadAutoStop:NO completion:completion];
+}
+
+- (void)recordAudioWithMaxDuration:(NSTimeInterval)duration vadAutoStop:(BOOL)vadAutoStop completion:(void (^)(NSString *path, NSUInteger size, NSError *err))completion {
     @synchronized(self) {
         if (_isRecording) {
             if (completion) {
@@ -2783,6 +2800,10 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     _audioRecorder.meteringEnabled = YES;
     _audioRecordCompletion = Block_copy(completion);
     _isRecording = YES;
+    _vadAutoStopEnabled = vadAutoStop;
+    _vadSpeechDetected = NO;
+    _vadStartTime = CACurrentMediaTime();
+    _vadLastSpeechTime = _vadStartTime;
 
     if (![_audioRecorder recordForDuration:duration]) {
         @synchronized(self) {
@@ -2858,6 +2879,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             _audioTimeoutTimer = nil;
         }
         _isRecording = NO;
+        _vadAutoStopEnabled = NO;
         if (_audioRecorder) {
             _audioRecorder.delegate = nil;
             [_audioRecorder release];
@@ -2898,6 +2920,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             _audioTimeoutTimer = nil;
         }
         _isRecording = NO;
+        _vadAutoStopEnabled = NO;
         if (_audioRecorder) {
             _audioRecorder.delegate = nil;
             [_audioRecorder release];
@@ -3592,6 +3615,19 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     } else if (_audioRecorder && [_audioRecorder isRecording]) {
         [_audioRecorder updateMeters];
         power = [_audioRecorder averagePowerForChannel:0];
+        if (_vadAutoStopEnabled) {
+            NSTimeInterval now = CACurrentMediaTime();
+            if (power > -36.0f) {
+                _vadSpeechDetected = YES;
+                _vadLastSpeechTime = now;
+            } else if (_vadSpeechDetected && (now - _vadLastSpeechTime) >= 1.8 && (now - _vadStartTime) >= 1.0) {
+                _vadAutoStopEnabled = NO;
+                [_audioRecorder stop];
+            } else if (!_vadSpeechDetected && (now - _vadStartTime) >= 5.0) {
+                _vadAutoStopEnabled = NO;
+                [_audioRecorder stop];
+            }
+        }
     } else {
         if (_micMeterTimer) {
             [_micMeterTimer invalidate];
@@ -4026,14 +4062,18 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 - (BOOL)startEdgeVoiceTurnWithDuration:(NSTimeInterval)duration withVision:(BOOL)withVision {
     if (!_edgeClient || !_edgeClient.isConnected) return NO;
 
-    NSTimeInterval clamped = (duration >= 1.0 && duration <= 10.0) ? duration : 3.0;
+    BOOL useVAD = (duration <= 0.0);
+    NSTimeInterval clamped = useVAD ? 20.0 : ((duration >= 1.0 && duration <= 20.0) ? duration : 5.0);
     NSUInteger targetGen = _edgeSessionGen;
     PAEdgeWebSocketClient *targetClient = _edgeClient;
     NSString *cam = ([_activeCamera isEqualToString:@"back"]) ? @"back" : @"front";
 
     [self registerUserActivityWithReason:@"edge_voice_turn"];
     [self setExpression:@"curious"];
-    [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:(withVision ? @"Recording voice + vision..." : @"Recording voice...")];
+    NSString *sub = useVAD
+        ? (withVision ? @"Listening + vision... (tap to send)" : @"Listening... (tap to send)")
+        : (withVision ? @"Recording voice + vision..." : @"Recording voice...");
+    [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
 
     void (^dispatchVoicePayload)(NSString *, NSString *) = ^(NSString *audioPath, NSString *imagePath) {
         [self setExpression:@"thinking"];
@@ -4083,7 +4123,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         });
     };
 
-    [self recordAudioDuration:clamped completion:^(NSString *path, NSUInteger size, NSError *err) {
+    [self recordAudioWithMaxDuration:clamped vadAutoStop:useVAD completion:^(NSString *path, NSUInteger size, NSError *err) {
         if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
             NSLog(@"[EdgeWS] Dropping voice payload for stale session");
             return;
@@ -4118,7 +4158,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if (gesture.state != UIGestureRecognizerStateEnded) return;
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     [self playSoundNamed:@"tink"];
-    if (![self startEdgeVoiceTurnWithDuration:3.0 withVision:NO]) {
+    if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
         [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
