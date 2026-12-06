@@ -139,7 +139,9 @@ function matchesTarsWakePhrase(transcript) {
   const normalized = String(transcript || "").trim();
   if (!normalized) return false;
   return /\b(?:tars|tar's|t\.a\.r\.s)\b/i.test(normalized) ||
-    /\b(?:hey|hi|oh|yo|stupid)\s+(?:tars|tarz|tares|tar)\b/i.test(normalized);
+    /^\s*(?:atars|tarz)\b/i.test(normalized) ||
+    /\b(?:hey|hi|oh|yo|stupid)\s+(?:tars|tarz|tares|tar)\b/i.test(normalized) ||
+    /^\s*haters(?:\s*[,.!?]?\s*$|\s*[,.!?]\s+\S)/i.test(normalized);
 }
 
 function jsonResponse(payload, status = 200) {
@@ -499,7 +501,7 @@ async function transcribeWithGroq(audioBytes, apiKey, options = {}) {
   form.append("model", "whisper-large-v3-turbo");
   if (options.wakeCheck === true) {
     form.append("language", "en");
-    form.append("prompt", "TARS.");
+    form.append("prompt", "Hey TARS. TARS, status report.");
   }
   form.append("response_format", "json");
 
@@ -529,7 +531,7 @@ async function transcribeWithCloudflareModel(audioBytes, aiBinding, model, optio
     ? {
         audio: uint8ArrayToBase64(audioBytes),
         ...(options.wakeCheck === true
-          ? { language: "en", initial_prompt: "TARS." }
+          ? { language: "en", initial_prompt: "Hey TARS. TARS, status report." }
           : {}),
       }
     : { audio: Array.from(audioBytes) };
@@ -1314,6 +1316,9 @@ export class TarsSession extends DurableObject {
           if (wakeCheck && !matchesTarsWakePhrase(transcript)) {
             safeSend({ type: "wake_ignored", transcript: transcript || "", stt_ms: sttMs });
             return;
+          }
+          if (wakeCheck) {
+            transcript = transcript.replace(/^\s*(?:haters|atars)\b/i, "Hey TARS");
           }
 
           if (!transcript) {

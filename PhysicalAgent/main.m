@@ -5110,11 +5110,16 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     if ([msgType isEqualToString:@"wake_ignored"]) {
         [self clearWakeInFlight];
         id sttMsObj = [json objectForKey:@"stt_ms"];
+        NSString *ignoredTranscript = [json objectForKey:@"transcript"];
+        NSUInteger ignoredLen = [ignoredTranscript isKindOfClass:[NSString class]] ? [ignoredTranscript length] : 0;
         if ([sttMsObj respondsToSelector:@selector(intValue)]) {
             [_edgeLastLatency release];
-            _edgeLastLatency = [@{ @"stt_ms": @([sttMsObj intValue]), @"wake_ignored": @(YES) } retain];
+            _edgeLastLatency = [@{
+                @"stt_ms": @([sttMsObj intValue]),
+                @"wake_ignored": @(YES)
+            } retain];
         }
-        NSLog(@"[Wake] Ignored non-wake speech");
+        NSLog(@"[Wake] Ignored non-wake speech (%lu chars)", (unsigned long)ignoredLen);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
         [self scheduleWakeListenerRestart:0.25];
         return;
