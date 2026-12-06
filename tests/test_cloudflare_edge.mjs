@@ -97,6 +97,11 @@ test("normalizeTarsAction extracts JSON action and normalizes expression", () =>
   );
   assert.equal(withMemory.remember, "User likes dark roast espresso");
   assert.deepEqual(withMemory.set_preference, { key: "greeting_style", value: "deadpan" });
+
+  const invalidVoice = edge.normalizeTarsAction(
+    '{"speech":"Noted.","expression":"neutral","set_preference":{"key":"voice_speaker","value":"unknown_voice"}}'
+  );
+  assert.equal(invalidVoice.set_preference, undefined);
 });
 
 test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () => {
