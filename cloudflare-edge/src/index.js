@@ -768,6 +768,10 @@ export class TarsSession extends DurableObject {
         mood.annoyance = clampPercent(mood.annoyance - 10, mood.annoyance);
         mood.warmth = clampPercent(mood.warmth + 8, mood.warmth);
         mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
+      } else if (eventName === "absence_return") {
+        mood.curiosity = clampPercent(mood.curiosity + 12, mood.curiosity);
+        mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
+        stats.last_interaction_at = nowMs;
       } else {
         ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
         return;
@@ -1112,4 +1116,14 @@ export default {
       200
     );
   },
+};
+
+export {
+  clampPercent,
+  decayMood,
+  applyPersonalityDeltas,
+  rejectEmDashes,
+  selectRelevantMemories,
+  buildSystemPrompt,
+  normalizeTarsAction,
 };
