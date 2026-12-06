@@ -109,6 +109,7 @@ ssh iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tm
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
 
 **Zero Unresolved Comments Policy (MANDATORY):**
-1. **No PR may be merged until every comment from every AI reviewer (CodeRabbit, Sourcery, Cubic, Qodo, Gemini, NVIDIA Nemotron) is addressed**, regardless of severity (critical, major, minor, low, or nit).
-2. **Repeat After Every Push**: Whenever a commit is pushed to fix comments, wait for all re-triggered checks and new review comments to appear, inspect them, and repeat the fix-and-wait loop until zero unresolved comments remain and all active checks pass.
-3. **Never merge while any check or re-review is still running.**
+1. **No PR may be merged until every comment, inline thread, and summary/check-output finding from all configured AI reviewers (CodeRabbit, Sourcery, Cubic, Qodo, Gemini, NVIDIA Nemotron) is addressed**, regardless of severity (critical, major, minor, low, or nit).
+2. **All Active Checks Must Pass**: All active CI and reviewer checks must complete successfully before merge (if a hosted app is explicitly skipped due to OSS rate limits, all other active checks must pass).
+3. **Repeat After Every Push**: Whenever a commit is pushed to fix comments, wait for all re-triggered checks and new review comments to appear, inspect them, resolve fixed threads after verifying, and repeat the fix-and-wait loop until zero unresolved comments remain and all active checks pass.
+4. **Never merge while any check, review, or re-review is still running.**
