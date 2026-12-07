@@ -554,7 +554,7 @@ class DeskCompanion:
         # 2. Expression Framing (set expression preset before applying fine gaze offset)
         expression = action.get("expression", "neutral")
         expr_res = self.set_expression(expression)
-        if isinstance(expr_res, dict) and expr_res.get("status") not in ("ok", None):
+        if isinstance(expr_res, dict) and ("error" in expr_res or expr_res.get("status") not in ("ok", None)):
             device_errors.append(f"expression: {expr_res.get('error', 'unconfirmed')}")
 
         # 3. Look at target (applies gaze target on top of the established expression)

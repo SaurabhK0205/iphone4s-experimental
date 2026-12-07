@@ -93,7 +93,7 @@ export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }
   }
 
   const allFiles = [];
-  for (let page = 1; page <= 10; page++) {
+  for (let page = 1; page <= 30; page++) {
     try {
       const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`, {
         headers: {

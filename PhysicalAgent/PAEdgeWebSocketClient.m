@@ -701,7 +701,11 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                 return;
             }
             NSData *pong = [self buildFrameWithOpcode:0xA payload:payload];
-            if (pong && [_writeBuffer length] + [pong length] <= kPAMaxWriteBufferBytes) {
+            if (pong) {
+                if ([_writeBuffer length] + [pong length] > kPAMaxWriteBufferBytes) {
+                    [self handleDisconnectWithMessage:@"write_buffer_limit_exceeded" forGeneration:streamGen];
+                    return;
+                }
                 [_writeBuffer appendData:pong];
                 [self flushWriteBuffer];
             }

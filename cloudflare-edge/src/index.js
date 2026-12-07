@@ -870,12 +870,16 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
 const DEFAULT_SESSION_ID = "iphone4s-primary";
 
 function shortHashHex(str) {
-  let h = 0x811c9dc5;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
   for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
-  return (h >>> 0).toString(16).padStart(8, "0");
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
 function normalizeSessionId(sessionId) {
@@ -883,7 +887,7 @@ function normalizeSessionId(sessionId) {
   if (!raw) return DEFAULT_SESSION_ID;
   const encoded = encodeURIComponent(raw).replace(/:/g, "%3A");
   if (encoded.length <= 128) return encoded || DEFAULT_SESSION_ID;
-  return `${encoded.slice(0, 119)}_${shortHashHex(encoded)}`;
+  return `${encoded.slice(0, 111)}_${shortHashHex(encoded)}`;
 }
 
 function kvKeyForSession(sessionId, key) {
