@@ -5,7 +5,9 @@ import {
   buildStackSpecificGuidance,
   callOpenAICompatibleStream,
   extractVerdict,
+  postCommentWithRetry,
   runOpenAICompatibleCascade,
+  splitDiffIntoChunks,
   stripThinkBlocks,
 } from "../scripts/pr-review-router.mjs";
 
@@ -34,6 +36,24 @@ test("extractVerdict enforces single unambiguous verdict", () => {
   assert.deepEqual(extractVerdict("**Verdict**: REQUEST_CHANGES"), { verdict: "REQUEST_CHANGES", reason: null });
   assert.equal(extractVerdict("No verdict here").verdict, null);
   assert.equal(extractVerdict("**Verdict**: APPROVE\n**Verdict**: REQUEST_CHANGES").verdict, null);
+});
+
+test("extractVerdict ignores verdict examples inside fenced code blocks", () => {
+  const fencedExample = "Template:\n```markdown\n**Verdict**: APPROVE\n```\n**Verdict**: REQUEST_CHANGES";
+  assert.deepEqual(extractVerdict(fencedExample), { verdict: "REQUEST_CHANGES", reason: null });
+  assert.equal(extractVerdict("```\n**Verdict**: APPROVE\n```").verdict, null);
+});
+
+test("splitDiffIntoChunks respects the size limit and keeps every file section", () => {
+  const section = (name, size) => `diff --git a/${name} b/${name}\n+${"x".repeat(size)}\n`;
+  const diff = `${section("alpha", 12)}${section("beta", 12)}${section("gamma", 12)}`;
+  const chunks = splitDiffIntoChunks(diff, 60);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks.every((chunk) => chunk.length <= 60));
+  assert.match(chunks.join("\n"), /alpha/);
+  assert.match(chunks.join("\n"), /beta/);
+  assert.match(chunks.join("\n"), /gamma/);
+  assert.deepEqual(splitDiffIntoChunks("", 60), []);
 });
 
 test("callOpenAICompatibleStream parses SSE chunks, strips <think>, and falls back to reasoning_content", async () => {
@@ -116,6 +136,89 @@ test("runOpenAICompatibleCascade fails over on HTTP 429 to next provider", async
     assert.equal(called.length, 2);
     assert.equal(res.provider, "OpenRouter");
     assert.equal(res.verdict, "APPROVE");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+function mockSseFetch(chunks) {
+  const encoder = new TextEncoder();
+  return async () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+          controller.close();
+        },
+      }),
+      { status: 200 }
+    );
+}
+
+test("callOpenAICompatibleStream stops reading at [DONE]", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = mockSseFetch([
+      'data: {"choices":[{"delta":{"content":"**Verdict**: APPROVE"},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+      'data: {"choices":[{"delta":{"content":"SHOULD_NOT_APPEAR"}}]}\n\n',
+    ]);
+    const out = await callOpenAICompatibleStream({ url: "https://example.test", apiKey: "k", model: "m", systemPrompt: "s", userPrompt: "u" });
+    assert.equal(out, "**Verdict**: APPROVE");
+    assert.doesNotMatch(out, /SHOULD_NOT_APPEAR/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("callOpenAICompatibleStream rejects an SSE stream without a completion signal", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = mockSseFetch([
+      'data: {"choices":[{"delta":{"content":"**Verdict**: APPROVE"}}]}\n\n',
+    ]);
+    await assert.rejects(
+      callOpenAICompatibleStream({ url: "https://example.test", apiKey: "k", model: "m", systemPrompt: "s", userPrompt: "u" }),
+      /completion signal/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("callOpenAICompatibleStream rejects provider error frames", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = mockSseFetch([
+      'data: {"choices":[{"delta":{"content":"**Verdict**: APPROVE"}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"error"}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    await assert.rejects(
+      callOpenAICompatibleStream({ url: "https://example.test", apiKey: "k", model: "m", systemPrompt: "s", userPrompt: "u" }),
+      /unsuccessfully/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("postCommentWithRetry appends exactly one computed dedup marker", async () => {
+  const originalFetch = globalThis.fetch;
+  const posts = [];
+  try {
+    globalThis.fetch = async (_url, options) => {
+      posts.push(JSON.parse(options.body).body);
+      return new Response("{}", { status: 201 });
+    };
+    const args = { repo: "owner/repo", prNumber: 42, githubToken: "token", body: "**Verdict**: APPROVE" };
+    await postCommentWithRetry(args);
+    assert.match(posts[0], /<!-- tars-audit:[0-9a-f]{24} -->/);
+
+    const markedBody = posts[0];
+    posts.length = 0;
+    await postCommentWithRetry({ ...args, body: markedBody });
+    assert.equal((posts[0].match(/tars-audit:/g) || []).length, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

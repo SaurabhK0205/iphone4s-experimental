@@ -42,8 +42,21 @@ export function buildStackSpecificGuidance(changedFiles = []) {
 export function extractVerdict(text) {
   const lines = String(text || '').split('\n');
   const rawVerdicts = [];
+  let fenceChar = null;
 
   for (const line of lines) {
+    const fence = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      const marker = fence[1][0];
+      if (!fenceChar) {
+        fenceChar = marker;
+      } else if (marker === fenceChar) {
+        fenceChar = null;
+      }
+      continue;
+    }
+    if (fenceChar) continue;
+
     const match = line.match(/^\s*(?:[-*+]\s+)?(?:\*{1,2}|#+)?\s*verdict(?:\*{1,2}|#+)?\s*:\s*(.+)$/i);
     if (!match) continue;
 
@@ -161,6 +174,73 @@ export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDif
   return diff;
 }
 
+export function splitDiffIntoChunks(diff, maxChars = 300000) {
+  const text = String(diff || '');
+  if (!text.trim()) return [];
+
+  const sections = [];
+  let current = [];
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ') && current.length > 0) {
+      sections.push(current.join('\n'));
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) sections.push(current.join('\n'));
+
+  const chunks = [];
+  let buffer = '';
+  for (const section of sections) {
+    if (section.length > maxChars) {
+      if (buffer.trim()) chunks.push(buffer);
+      buffer = '';
+
+      const lines = section.split('\n');
+      const firstHunk = lines.findIndex((line) => line.startsWith('@@ '));
+      const header = firstHunk >= 0 ? lines.slice(0, firstHunk).join('\n') : lines[0];
+      const rest = firstHunk >= 0 ? lines.slice(firstHunk) : lines.slice(1);
+      const headerPrefix = header ? `${header}\n` : '';
+      let part = headerPrefix;
+
+      for (const hunkLine of rest) {
+        const candidate = `${part}${hunkLine}\n`;
+        if (candidate.length > maxChars && part.trim() !== header.trim()) {
+          chunks.push(part);
+          part = headerPrefix;
+        }
+        if (`${headerPrefix}${hunkLine}\n`.length > maxChars) {
+          throw new Error(`Diff hunk exceeds ${maxChars} characters and cannot be chunked safely`);
+        }
+        part += `${hunkLine}\n`;
+      }
+      if (part.trim()) chunks.push(part);
+      continue;
+    }
+
+    const candidate = buffer ? `${buffer}\n${section}` : section;
+    if (candidate.length > maxChars) {
+      chunks.push(buffer);
+      buffer = section;
+    } else {
+      buffer = candidate;
+    }
+  }
+  if (buffer.trim()) chunks.push(buffer);
+  return chunks;
+}
+
+export async function fetchPrDiffChunks({ repo, prNumber, baseRef, githubToken, maxDiffChars = 300000 }) {
+  const diff = await fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars });
+  return splitDiffIntoChunks(diff, maxDiffChars);
+}
+
+export function formatChunkPrompt({ prNumber, index, total, chunk }) {
+  const part = total > 1 ? ` (part ${index}/${total})` : '';
+  return `--- GIT DIFF FOR PULL REQUEST #${prNumber}${part} ---\n\n${chunk}`;
+}
+
 async function readWithIdleTimeout(reader, idleTimeoutMs) {
   let timer = null;
   try {
@@ -233,6 +313,9 @@ export async function callOpenAICompatibleStream({
       if (choice?.finish_reason === 'length') {
         throw new Error('Provider truncated JSON response (finish_reason=length)');
       }
+      if (data?.error || choice?.finish_reason === 'error' || choice?.finish_reason === 'content_filter') {
+        throw new Error(`Provider JSON response failed (${data?.error?.message || choice?.finish_reason})`);
+      }
       const msg = choice?.message;
       const raw = msg?.content || msg?.reasoning_content || '';
       return stripThinkBlocks(raw);
@@ -244,6 +327,7 @@ export async function callOpenAICompatibleStream({
     let contentText = '';
     let reasoningText = '';
     let finishReason = null;
+    let sawCompletion = false;
 
     try {
       while (true) {
@@ -257,20 +341,32 @@ export async function callOpenAICompatibleStream({
 
         const lines = sseBuffer.split('\n');
         sseBuffer = lines.pop() || '';
+        let stopReading = false;
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || !trimmed.startsWith('data:')) continue;
           const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
+          if (payload === '[DONE]') {
+            sawCompletion = true;
+            stopReading = true;
+            break;
+          }
           let chunk;
           try {
             chunk = JSON.parse(payload);
           } catch {
             continue;
           }
+          if (chunk?.error) {
+            throw new Error(`Provider stream reported an error (${chunk.error.message || 'unknown'})`);
+          }
           const choice = chunk?.choices?.[0];
           if (typeof choice?.finish_reason === 'string') {
             finishReason = choice.finish_reason;
+            if (finishReason === 'error' || finishReason === 'content_filter') {
+              throw new Error(`Provider stream ended unsuccessfully (${finishReason})`);
+            }
+            if (finishReason === 'stop') sawCompletion = true;
           }
           const delta = choice?.delta;
           if (typeof delta?.content === 'string') {
@@ -280,11 +376,15 @@ export async function callOpenAICompatibleStream({
             reasoningText += delta.reasoning_content;
           }
         }
+        if (stopReading) break;
       }
     } finally {
       reader.cancel().catch(() => {});
     }
 
+    if (!sawCompletion) {
+      throw new Error('Provider stream ended without a completion signal');
+    }
     if (finishReason === 'length') {
       throw new Error('Provider truncated stream response (finish_reason=length)');
     }
@@ -339,8 +439,9 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
   const url = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments`;
-  const marker = `<!-- tars-audit:${createHash('sha256').update(body).digest('hex').slice(0, 24)} -->`;
-  const markedBody = body.includes('<!-- tars-audit:') ? body : `${body}\n\n${marker}`;
+  const normalizedBody = String(body || '').replace(/\s*<!-- tars-audit:[^\n>]* -->\s*$/, '').trimEnd();
+  const marker = `<!-- tars-audit:${createHash('sha256').update(normalizedBody).digest('hex').slice(0, 24)} -->`;
+  const markedBody = `${normalizedBody}\n\n${marker}`;
   const attemptStartIso = new Date(Date.now() - 60 * 1000).toISOString();
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {

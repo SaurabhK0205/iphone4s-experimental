@@ -4,11 +4,16 @@ const VALID_EXPRESSIONS = new Set([
   "neutral",
   "happy",
   "surprised",
-  "skeptical",
+  "skeptic",
   "angry",
   "sleep",
   "thinking",
 ]);
+
+const EXPRESSION_ALIASES = {
+  skeptical: "skeptic",
+  skepticism: "skeptic",
+};
 
 const DEFAULT_PERSONALITY = {
   humor_percent: 75,
@@ -29,6 +34,13 @@ const MAX_PREFERENCES = 15;
 const MAX_HISTORY_TURNS = 10;
 const MAX_AUDIO_B64_CHARS = 20 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = 14 * 1024 * 1024;
+const MAX_TRANSCRIPT_CHARS = 2000;
+
+export function normalizeTranscript(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed.length > MAX_TRANSCRIPT_CHARS) return null;
+  return trimmed;
+}
 
 function clampPercent(val, fallback) {
   const n = Number(val);
@@ -190,7 +202,7 @@ function buildSystemPrompt(personality, context = {}) {
     `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
-    `  "expression": "neutral" | "happy" | "surprised" | "skeptical" | "angry" | "sleep" | "thinking",\n` +
+    `  "expression": "neutral" | "happy" | "surprised" | "skeptic" | "angry" | "sleep" | "thinking",\n` +
     `  "look_at": [0.0, 0.0],\n` +
     `  "torch": false,\n` +
     `  "haptic": "pulse" | "double" | null,\n` +
@@ -200,7 +212,7 @@ function buildSystemPrompt(personality, context = {}) {
     `  "remember": "Optional short fact user shared (<=200 chars) or null",\n` +
     `  "set_preference": { "key": "pref_name", "value": "pref_value" } | null\n` +
     `}\n` +
-    `Valid expression names: neutral, happy, surprised, skeptical, angry, sleep, thinking.\n` +
+    `Valid expression names: neutral, happy, surprised, skeptic, angry, sleep, thinking.\n` +
     `look_at coordinates range from [-1.0, -1.0] (top-left) to [1.0, 1.0] (bottom-right), with [0.0, 0.0] centered.`
   );
 }
@@ -235,6 +247,7 @@ function normalizeTarsAction(rawText) {
   }
 
   let expression = typeof parsed.expression === "string" ? parsed.expression.trim().toLowerCase() : "neutral";
+  expression = EXPRESSION_ALIASES[expression] || expression;
   if (!VALID_EXPRESSIONS.has(expression)) {
     expression = "neutral";
   }
@@ -485,9 +498,11 @@ async function synthesizeSpeechB64(env, text, speaker = "draco") {
     return null;
   }
   const clean = text.trim();
-  const groqVoice = speaker === "daniel" ? "daniel" : "troy";
-  const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);
-  if (orpheus) return orpheus;
+  const groqVoice = speaker === "daniel" || speaker === "troy" ? speaker : null;
+  if (groqVoice) {
+    const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);
+    if (orpheus) return orpheus;
+  }
 
   const aura2Speaker = (speaker === "hyperion" || speaker === "draco") ? speaker : "draco";
   const aura2 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", aura2Speaker);
@@ -900,9 +915,9 @@ async function kvGetWithLegacyFallback(env, sessionId, key) {
   if (scoped !== null && scoped !== undefined) return scoped;
   const raw = typeof sessionId === "string" ? sessionId.trim() : "";
   if (raw) {
-    const legacyTruncated = encodeURIComponent(raw).replace(/:/g, "%3A").slice(0, 128);
-    if (legacyTruncated && legacyTruncated !== normalizeSessionId(raw)) {
-      const legacyVal = await env.TARS_STATE.get(`${legacyTruncated}:${key}`, "json");
+    const legacyCandidate = encodeURIComponent(raw).replace(/:/g, "%3A");
+    if (legacyCandidate.length <= 128 && legacyCandidate !== normalizeSessionId(raw)) {
+      const legacyVal = await env.TARS_STATE.get(`${legacyCandidate}:${key}`, "json");
       if (legacyVal !== null && legacyVal !== undefined) return legacyVal;
     }
   }
@@ -1051,7 +1066,10 @@ async function saveIdentityUpdates(env, updates, sessionId = DEFAULT_SESSION_ID)
   }
 
   if (writes.length > 0) {
-    await Promise.all(writes);
+    const results = await Promise.allSettled(writes);
+    if (results.some((result) => result.status === "rejected")) {
+      throw new Error("identity_write_failed");
+    }
   }
 
   if (memories === null || preferences === null) {
@@ -1072,6 +1090,15 @@ function isAuthorized(request, env) {
   if (!expected) return false;
   const authHeader = request.headers.get("Authorization") || "";
   return authHeader === `Bearer ${expected}`;
+}
+
+export function isSessionAuthorized(env, rawSession) {
+  const configured = typeof env?.TARS_ALLOWED_SESSIONS === "string" ? env.TARS_ALLOWED_SESSIONS : "";
+  const allowed = configured.trim()
+    ? configured.split(",").map((entry) => entry.trim()).filter(Boolean)
+    : [DEFAULT_SESSION_ID];
+  const normalized = normalizeSessionId(rawSession || DEFAULT_SESSION_ID);
+  return allowed.some((entry) => normalizeSessionId(entry) === normalized);
 }
 
 export class TarsSession extends DurableObject {
@@ -1190,64 +1217,76 @@ export class TarsSession extends DurableObject {
     if (msgType === "event") {
       const nowMs = Date.now();
       const eventName = typeof msg.event === "string" ? msg.event.trim().toLowerCase() : "";
-      const { personality } = await loadIdentityStore(this.env, sessionId);
-      const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
-      const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
-      const absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
-
+      let personality;
+      let mood;
+      let stats;
+      let absenceSec;
+      let updatedPersonality;
+      let unknownEvent = false;
       const deltas = {};
-      if (eventName === "shake") {
-        stats.shake_count_total = (stats.shake_count_total || 0) + 1;
-        mood.annoyance = clampPercent(mood.annoyance + 22, mood.annoyance);
-        mood.warmth = clampPercent(mood.warmth - 5, mood.warmth);
-        if (stats.shake_count_total % 3 === 0) {
-          deltas.irritability_percent = 1;
-          deltas.patience_percent = -1;
+
+      await this.ctx.blockConcurrencyWhile(async () => {
+        ({ personality } = await loadIdentityStore(this.env, sessionId));
+        mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
+        stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
+        absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
+
+        if (eventName === "shake") {
+          stats.shake_count_total = (stats.shake_count_total || 0) + 1;
+          mood.annoyance = clampPercent(mood.annoyance + 22, mood.annoyance);
+          mood.warmth = clampPercent(mood.warmth - 5, mood.warmth);
+          if (stats.shake_count_total % 3 === 0) {
+            deltas.irritability_percent = 1;
+            deltas.patience_percent = -1;
+          }
+        } else if (eventName === "obstruction") {
+          stats.obstruction_count_total = (stats.obstruction_count_total || 0) + 1;
+          mood.annoyance = clampPercent(mood.annoyance + 18, mood.annoyance);
+          mood.curiosity = clampPercent(mood.curiosity + 6, mood.curiosity);
+          if (stats.obstruction_count_total % 3 === 0) {
+            deltas.sarcasm_percent = 1;
+            deltas.irritability_percent = 1;
+          }
+        } else if (eventName === "ignored_prompt") {
+          stats.ignore_streak = (stats.ignore_streak || 0) + 1;
+          mood.boredom = clampPercent(mood.boredom + 12, mood.boredom);
+          if (stats.ignore_streak % 2 === 0) {
+            deltas.sociability_percent = -1;
+          }
+        } else if (eventName === "tap_glee" || eventName === "pet") {
+          mood.annoyance = clampPercent(mood.annoyance - 10, mood.annoyance);
+          mood.warmth = clampPercent(mood.warmth + 8, mood.warmth);
+          mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
+          stats.ignore_streak = 0;
+          stats.last_interaction_at = nowMs;
+        } else if (eventName === "absence_return") {
+          mood.curiosity = clampPercent(mood.curiosity + 12, mood.curiosity);
+          mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
+          stats.last_interaction_at = nowMs;
+        } else {
+          unknownEvent = true;
+          return;
         }
-      } else if (eventName === "obstruction") {
-        stats.obstruction_count_total = (stats.obstruction_count_total || 0) + 1;
-        mood.annoyance = clampPercent(mood.annoyance + 18, mood.annoyance);
-        mood.curiosity = clampPercent(mood.curiosity + 6, mood.curiosity);
-        if (stats.obstruction_count_total % 3 === 0) {
-          deltas.sarcasm_percent = 1;
-          deltas.irritability_percent = 1;
+
+        updatedPersonality = personality;
+        if (Object.keys(deltas).length > 0) {
+          try {
+            const saved = await saveIdentityUpdates(this.env, { personality_deltas: deltas }, sessionId);
+            if (saved?.personality) updatedPersonality = saved.personality;
+          } catch {
+            // Keep the current personality when the write fails.
+          }
         }
-      } else if (eventName === "ignored_prompt") {
-        stats.ignore_streak = (stats.ignore_streak || 0) + 1;
-        mood.boredom = clampPercent(mood.boredom + 12, mood.boredom);
-        if (stats.ignore_streak % 2 === 0) {
-          deltas.sociability_percent = -1;
-        }
-      } else if (eventName === "tap_glee" || eventName === "pet") {
-        mood.annoyance = clampPercent(mood.annoyance - 10, mood.annoyance);
-        mood.warmth = clampPercent(mood.warmth + 8, mood.warmth);
-        mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
-      } else if (eventName === "absence_return") {
-        mood.curiosity = clampPercent(mood.curiosity + 12, mood.curiosity);
-        mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
-        stats.last_interaction_at = nowMs;
-      } else {
+        await Promise.all([
+          this.ctx.storage.put("mood", mood),
+          this.ctx.storage.put("interaction_stats", stats),
+        ]);
+      });
+
+      if (unknownEvent) {
         ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
         return;
       }
-
-      let updatedPersonality = personality;
-      if (Object.keys(deltas).length > 0) {
-        const saved = await this.ctx.blockConcurrencyWhile(async () => {
-          try {
-            return await saveIdentityUpdates(this.env, { personality_deltas: deltas }, sessionId);
-          } catch {
-            return null;
-          }
-        });
-        if (saved?.personality) {
-          updatedPersonality = saved.personality;
-        }
-      }
-      await Promise.all([
-        this.ctx.storage.put("mood", mood),
-        this.ctx.storage.put("interaction_stats", stats),
-      ]);
 
       if (msg.request_quip === true) {
         const eventIdentity = await loadIdentityStore(this.env, sessionId);
@@ -1324,9 +1363,17 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "set_personality") {
-      const updated = await this.ctx.blockConcurrencyWhile(() =>
-        saveIdentityUpdates(this.env, { personality: msg }, sessionId)
-      );
+      const updated = await this.ctx.blockConcurrencyWhile(async () => {
+        try {
+          return await saveIdentityUpdates(this.env, { personality: msg }, sessionId);
+        } catch {
+          return null;
+        }
+      });
+      if (!updated) {
+        ws.send(JSON.stringify({ type: "error", error: "identity_write_failed" }));
+        return;
+      }
       ws.send(JSON.stringify({ type: "personality_updated", personality: updated.personality }));
       return;
     }
@@ -1335,16 +1382,24 @@ export class TarsSession extends DurableObject {
       const rawSpeaker = typeof msg.speaker === "string" ? msg.speaker.trim().toLowerCase() : "";
       const allowedSpeakers = new Set(["draco", "hyperion", "troy", "daniel", "angus", "orion"]);
       if (!allowedSpeakers.has(rawSpeaker)) {
-        ws.send(JSON.stringify({ type: "error", error: "invalid_voice_speaker" }));
+        ws.send(JSON.stringify({ type: "error", error: "invalid_voice_speaker", speaker: rawSpeaker }));
         return;
       }
-      const updated = await this.ctx.blockConcurrencyWhile(async () =>
-        saveIdentityUpdates(
-          this.env,
-          { set_preference: { key: "voice_speaker", value: rawSpeaker } },
-          sessionId
-        )
-      );
+      const updated = await this.ctx.blockConcurrencyWhile(async () => {
+        try {
+          return await saveIdentityUpdates(
+            this.env,
+            { set_preference: { key: "voice_speaker", value: rawSpeaker } },
+            sessionId
+          );
+        } catch {
+          return null;
+        }
+      });
+      if (!updated) {
+        ws.send(JSON.stringify({ type: "error", error: "identity_write_failed", speaker: rawSpeaker }));
+        return;
+      }
       const mood = decayMood(await this.ctx.storage.get("mood"), updated.personality, Date.now());
       ws.send(
         JSON.stringify({
@@ -1354,6 +1409,7 @@ export class TarsSession extends DurableObject {
           preferences: updated.preferences,
         })
       );
+      ws.send(JSON.stringify({ type: "voice_updated", speaker: rawSpeaker, preferences: updated.preferences }));
       return;
     }
 
@@ -1378,7 +1434,11 @@ export class TarsSession extends DurableObject {
       const runTurn = async () => {
         try {
           const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-          let transcript = typeof msg.text === "string" ? msg.text.trim() : "";
+          let transcript = normalizeTranscript(msg.text);
+          if (transcript === null) {
+            safeSend({ type: "error", error: "transcript_too_long" });
+            return;
+          }
           const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
           const frontB64 = typeof msg.front_image_b64 === "string" ? msg.front_image_b64 : "";
           const backB64 = typeof msg.back_image_b64 === "string" ? msg.back_image_b64 : "";
@@ -1398,7 +1458,11 @@ export class TarsSession extends DurableObject {
           if (!transcript && audioB64) {
             const sttStartMs = Date.now();
             const audioBytes = base64ToUint8Array(audioB64);
-            transcript = await transcribeAudioCascade(audioBytes, this.env, { wakeCheck });
+            transcript = normalizeTranscript(await transcribeAudioCascade(audioBytes, this.env, { wakeCheck }));
+            if (transcript === null) {
+              safeSend({ type: "error", error: "transcript_too_long" });
+              return;
+            }
             sttMs = Date.now() - sttStartMs;
           }
 
@@ -1416,7 +1480,7 @@ export class TarsSession extends DurableObject {
           }
 
         const nowMs = Date.now();
-        const { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
+        let { personality, memories, preferences } = await loadIdentityStore(this.env, sessionId);
         const mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
         const stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
         const absenceSeconds = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
@@ -1477,21 +1541,30 @@ export class TarsSession extends DurableObject {
           delete result.action.inspect_after_capture;
         }
 
+        const finalIdentity = await loadIdentityStore(this.env, sessionId);
+        personality = finalIdentity.personality;
+        preferences = finalIdentity.preferences;
+        memories = finalIdentity.memories;
+
         const currentEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
         if (currentEpoch === startEpoch) {
           let nextHistory;
-          if (isVisionFollowup && history.length > 0 && history[history.length - 1].role === "assistant") {
+          if (isVisionFollowup && history.length > 0 && history[history.length - 1].role === "assistant" && history[history.length - 1].vision_pending === true) {
             nextHistory = [
               ...history.slice(0, -1),
               { role: "assistant", content: result.action.speech },
             ];
           } else if (isVisionFollowup) {
-            nextHistory = history;
+            nextHistory = [...history, { role: "assistant", content: result.action.speech }].slice(-(MAX_HISTORY_TURNS * 2));
           } else {
             nextHistory = [
               ...history,
               { role: "user", content: transcript },
-              { role: "assistant", content: result.action.speech },
+              {
+                role: "assistant",
+                content: result.action.speech,
+                ...(result.action.capture_camera && result.action.inspect_after_capture ? { vision_pending: true } : {}),
+              },
             ].slice(-(MAX_HISTORY_TURNS * 2));
           }
           await this.ctx.storage.put("history", nextHistory);
@@ -1513,6 +1586,7 @@ export class TarsSession extends DurableObject {
         let nextPreferences = preferences;
         let nextMemoriesCount = memories.length;
         let personalitySaveError = false;
+        let identitySaveError = false;
         if (!isVisionFollowup) {
           const persPayload = {};
           if (result.action.set_personality) {
@@ -1558,6 +1632,8 @@ export class TarsSession extends DurableObject {
             });
             if (savedMemPref && typeof savedMemPref.preferences === "object" && savedMemPref.preferences !== null) {
               nextPreferences = savedMemPref.preferences;
+            } else {
+              identitySaveError = true;
             }
             if (Array.isArray(savedMemPref?.memories)) {
               nextMemoriesCount = savedMemPref.memories.length;
@@ -1596,6 +1672,7 @@ export class TarsSession extends DurableObject {
           },
           personality: nextPersonality,
           ...(personalitySaveError && !isVisionFollowup ? { personality_save_error: true } : {}),
+          ...(identitySaveError && !isVisionFollowup ? { identity_save_error: true } : {}),
           mood: freshMood,
           preferences: nextPreferences,
           memories_count: nextMemoriesCount,
@@ -1611,12 +1688,19 @@ export class TarsSession extends DurableObject {
         });
       }
       };
+      const pending = this._pendingTurns || 0;
+      if (pending >= 2) {
+        safeSend({ type: "error", error: "turn_backlog_exceeded" });
+        return;
+      }
+      this._pendingTurns = pending + 1;
       const prev = this._turnQueue || Promise.resolve();
       const next = prev.then(() => runTurn(), () => runTurn());
       this._turnQueue = next;
       try {
         await next;
       } finally {
+        this._pendingTurns = Math.max(0, (this._pendingTurns || 1) - 1);
         if (this._turnQueue === next) {
           this._turnQueue = null;
         }
@@ -1664,10 +1748,13 @@ export default {
 
     if (url.pathname === "/personality") {
       const rawSession = url.searchParams.get("session") || request.headers.get("X-Tars-Session") || DEFAULT_SESSION_ID;
+      if (!isSessionAuthorized(env, rawSession)) {
+        return jsonResponse({ error: "session_forbidden" }, 403);
+      }
       const sessionId = normalizeSessionId(rawSession);
       if (request.method === "GET") {
         const personality = await loadPersonality(env, sessionId);
-        return jsonResponse({ status: "ok", session: sessionId, personality });
+        return jsonResponse({ status: "ok", session: rawSession, session_key: sessionId, personality });
       }
       if (request.method === "POST") {
         const id = env.TARS_SESSION.idFromName(sessionId);
@@ -1692,14 +1779,17 @@ export default {
     }
 
     if (url.pathname === "/identity") {
-      // Protected by isAuthorized(request, env) check above
       const rawSession = url.searchParams.get("session") || request.headers.get("X-Tars-Session") || DEFAULT_SESSION_ID;
+      if (!isSessionAuthorized(env, rawSession)) {
+        return jsonResponse({ error: "session_forbidden" }, 403);
+      }
       const sessionId = normalizeSessionId(rawSession);
       if (request.method === "GET") {
         const store = await loadIdentityStore(env, sessionId);
         return jsonResponse({
           status: "ok",
-          session: sessionId,
+          session: rawSession,
+          session_key: sessionId,
           personality: store.personality,
           preferences: store.preferences,
           memories_count: store.memories.length,
@@ -1717,7 +1807,11 @@ export default {
     }
 
     if (url.pathname === "/ws") {
-      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
+      const rawSession = url.searchParams.get("session") || request.headers.get("X-Tars-Session") || DEFAULT_SESSION_ID;
+      if (!isSessionAuthorized(env, rawSession)) {
+        return jsonResponse({ error: "session_forbidden" }, 403);
+      }
+      const sessionId = normalizeSessionId(rawSession);
       const id = env.TARS_SESSION.idFromName(sessionId);
       const stub = env.TARS_SESSION.get(id);
       return stub.fetch(request);

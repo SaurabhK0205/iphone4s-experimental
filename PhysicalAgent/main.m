@@ -1492,7 +1492,7 @@ static volatile int32_t s_activeProximityGen = 0;
     // Glanceable Mood & Voice Accent Badge
     _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 116, 10, 104, 16)];
     _hudMetaLabel.backgroundColor = [UIColor clearColor];
-    _hudMetaLabel.textColor = [UIColor colorWithRed:0.12 green:0.86 blue:0.98 alpha:0.78];
+    _hudMetaLabel.textColor = [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:0.78];
     _hudMetaLabel.font = [UIFont fontWithName:@"Courier-Bold" size:9.5];
     _hudMetaLabel.textAlignment = NSTextAlignmentRight;
     _hudMetaLabel.adjustsFontSizeToFitWidth = YES;
@@ -5719,6 +5719,15 @@ static void *SocketServerThread(void *arg) {
                     NSString *command = [cmdDict objectForKey:@"command"];
                     BOOL handledAsynchronously = NO;
 
+                    BOOL hasConfiguredToken = (configuredToken && [configuredToken length] > 0);
+                    if (!hasConfiguredToken && !isLoopback) {
+                        NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for sensitive commands"};
+                        NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                        SafeSendAndClose(ctx, errData);
+                        [ctx release];
+                        return;
+                    }
+
                     if ([command isEqualToString:@"ping"]) {
                         [response setObject:@"pong" forKey:@"status"];
                         if (g_viewController) [response addEntriesFromDictionary:[g_viewController getTelemetry]];
@@ -6141,14 +6150,26 @@ static void *SocketServerThread(void *arg) {
                             }
                         });
                     } else if ([command isEqualToString:@"edge_connect"]) {
+                        if (!hasConfiguredToken && !isLoopback) {
+                            NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for edge_connect"};
+                            NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                            SafeSendAndClose(ctx, errData);
+                            [ctx release];
+                            return;
+                        }
                         NSString *urlStr = [cmdDict objectForKey:@"url"];
                         NSString *token = [cmdDict objectForKey:@"token"];
+                        NSString *edgeToken = [cmdDict objectForKey:@"edge_token"];
+                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
+                            NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+                            edgeToken = [edgePrefs objectForKey:@"edge_token"];
+                        }
                         if (!urlStr || ![urlStr isKindOfClass:[NSString class]] || [urlStr length] == 0) {
                             urlStr = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
                         }
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (g_viewController) {
-                                [g_viewController connectEdgeURL:urlStr token:([token isKindOfClass:[NSString class]] ? token : nil)];
+                                [g_viewController connectEdgeURL:urlStr token:([edgeToken isKindOfClass:[NSString class]] ? edgeToken : nil)];
                             }
                         });
                         [response setObject:@"ok" forKey:@"status"];
@@ -6184,6 +6205,13 @@ static void *SocketServerThread(void *arg) {
                             });
                         }
                     } else if ([command isEqualToString:@"edge_status"]) {
+                        if (!hasConfiguredToken && !isLoopback) {
+                            NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for edge_status"};
+                            NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                            SafeSendAndClose(ctx, errData);
+                            [ctx release];
+                            return;
+                        }
                         handledAsynchronously = YES;
                         [ctx retain];
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -6260,6 +6288,13 @@ static void *SocketServerThread(void *arg) {
                             });
                         });
                     } else if ([command isEqualToString:@"edge_voice_turn"]) {
+                        if (!hasConfiguredToken && !isLoopback) {
+                            NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for edge_voice_turn"};
+                            NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                            SafeSendAndClose(ctx, errData);
+                            [ctx release];
+                            return;
+                        }
                         id durObj = [cmdDict objectForKey:@"duration"];
                         NSTimeInterval dur = (durObj && [durObj respondsToSelector:@selector(doubleValue)]) ? [durObj doubleValue] : 3.0;
                         id withVisionObj = [cmdDict objectForKey:@"with_vision"];

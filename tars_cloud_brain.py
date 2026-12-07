@@ -31,6 +31,7 @@ logger.addHandler(logging.NullHandler())
 MAX_AUDIO_BYTES = 15 * 1024 * 1024  # 15MB limit
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10MB limit
 MAX_CONCURRENT_WORKERS = 4
+_DNS_RESOLVER = socket.getaddrinfo
 
 
 class _RequestContext:
@@ -41,6 +42,7 @@ class _RequestContext:
         self.ssl_sock: Any = None
         self.sock: Any = None
         self.resp: Any = None
+        self.dns_deadline: Optional[float] = None
         self.lock = threading.Lock()
 
     def abort(self) -> None:
@@ -69,6 +71,35 @@ class _RequestContext:
 
 
 _THREAD_CONTEXTS: Dict[int, _RequestContext] = {}
+
+
+def _bounded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+    """Bound DNS resolution by the request deadline so it cannot hold an HTTP permit."""
+    ctx = _THREAD_CONTEXTS.get(threading.get_ident())
+    if ctx is None or ctx.dns_deadline is None:
+        return _DNS_RESOLVER(host, port, *args, **kwargs)
+
+    remaining = max(ctx.dns_deadline - time.monotonic(), 0.0)
+    if remaining <= 0.0:
+        raise TimeoutError("DNS resolution exceeded request deadline")
+
+    box: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def resolve() -> None:
+        try:
+            box["value"] = _DNS_RESOLVER(host, port, *args, **kwargs)
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=resolve, daemon=True).start()
+    if not done.wait(timeout=remaining):
+        raise TimeoutError("DNS resolution exceeded request deadline")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 def _tars_audit_hook(event: str, args: tuple) -> None:
@@ -110,6 +141,11 @@ try:
     sys.addaudithook(_tars_audit_hook)
 except Exception:
     pass
+
+try:
+    socket.getaddrinfo = _bounded_getaddrinfo
+except Exception:
+    logger.warning("Could not install bounded DNS resolver")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -301,6 +337,7 @@ class TarsCloudBrain:
             raise TimeoutError("HTTP worker admission limit reached: system busy or network DNS blocked")
 
         ctx = _RequestContext()
+        ctx.dns_deadline = deadline
         result_box: List[bytes] = []
         exception_box: List[Exception] = []
         done_event = threading.Event()
@@ -475,14 +512,15 @@ class TarsCloudBrain:
             f"1. Tone: Deadpan, dry, concise, witty when humor is high, brutally candid when honesty is high.\n"
             f"2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler.\n"
             f"3. Spoken Brevity: Keep the 'speech' field concise (1 to 3 short sentences) because it will be spoken out loud.\n"
-            f"4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, an LED torch, and haptics.\n"
+            f"4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, an LED torch, and haptics. Set camera to front or back only when the user explicitly asks for a new photo, otherwise null.\n"
             f"5. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n"
             f"{{\n"
             f'  "speech": "Text to be spoken aloud by TARS",\n'
             f'  "expression": "neutral" | "happy" | "surprised" | "skeptical" | "angry" | "sleep" | "thinking",\n'
             f'  "look_at": [0.0, 0.0],\n'
             f'  "torch": false,\n'
-            f'  "haptic": "pulse" | "double" | null\n'
+            f'  "haptic": "pulse" | "double" | null,\n'
+            f'  "camera": null\n'
             f"}}\n"
             f"Valid expression names: neutral, happy, surprised, skeptical, angry, sleep, thinking.\n"
             f"look_at coordinates range from [-1.0, -1.0] (top-left) to [1.0, 1.0] (bottom-right), with [0.0, 0.0] centered."
@@ -577,6 +615,7 @@ class TarsCloudBrain:
             "look_at": [0.0, 0.0],
             "torch": False,
             "haptic": "pulse",
+            "camera": None,
             "_fallback": True,
         }
         return fallback_action
@@ -888,6 +927,7 @@ class TarsCloudBrain:
                 "look_at": [0.0, 0.0],
                 "torch": False,
                 "haptic": "pulse",
+                "camera": None,
             }
 
         # Normalize action keys and validate types
@@ -913,7 +953,7 @@ class TarsCloudBrain:
             elif isinstance(torch_raw, bool):
                 torch = torch_raw
             elif isinstance(torch_raw, (int, float)):
-                torch = bool(torch_raw)
+                torch = torch_raw == 1
             else:
                 torch = False
         else:
@@ -922,12 +962,18 @@ class TarsCloudBrain:
         if haptic not in ("pulse", "double", None):
             haptic = None
 
+        camera_raw = action.get("camera")
+        camera = str(camera_raw).strip().lower() if camera_raw is not None else None
+        if camera not in ("front", "back"):
+            camera = None
+
         return {
             "speech": speech,
             "expression": expression,
             "look_at": look_at,
             "torch": torch,
             "haptic": haptic,
+            "camera": camera,
         }
 
     def _record_turn(self, history: List[Dict[str, Any]], user_text: str, assistant_text: str) -> None:

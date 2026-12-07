@@ -1,4 +1,5 @@
 #import "PAEdgeWebSocketClient.h"
+#import <dispatch/dispatch.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 
@@ -91,6 +92,8 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     NSUInteger _connectionGen;
     NSUInteger _activeStreamGen;
     NSUInteger _pendingWriteBytes;
+    NSUInteger _reservedWriteBytes;
+    BOOL _networkThreadRunning;
     NSDictionary *_activeConfig;
     NSString *_endpointURL;
     NSString *_expectedAcceptKey;
@@ -199,6 +202,9 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     [cfg setObject:fullPath forKey:@"path"];
     [cfg setObject:urlString forKey:@"url"];
     if (token && [token length] > 0) {
+        if ([token rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {
+            return nil;
+        }
         [cfg setObject:token forKey:@"token"];
     }
     return [[cfg copy] autorelease];
@@ -218,7 +224,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
             _isConnected = NO;
             [_lastError release];
             _lastError = [@"invalid_or_insecure_websocket_url" copy];
-            if (_networkThread && [_networkThread isExecuting]) {
+            if (_networkThread && _networkThreadRunning) {
                 [self performSelector:@selector(cancelAndTeardownOnNetworkThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
             }
             return;
@@ -239,11 +245,12 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                                     @(gen), @"gen",
                                     nil];
 
-        if (_networkThread && [_networkThread isExecuting]) {
+        if (_networkThread && _networkThreadRunning) {
             [self performSelector:@selector(restartConnectionWithParams:) onThread:_networkThread withObject:openParams waitUntilDone:NO];
         } else {
             [_networkThread release];
             _networkThread = [[NSThread alloc] initWithTarget:self selector:@selector(networkThreadEntry:) object:openParams];
+            _networkThreadRunning = YES;
             [_networkThread start];
         }
     }
@@ -254,7 +261,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         _shouldReconnect = NO;
         _isConnected = NO;
         _connectionGen++;
-        if (_networkThread && [_networkThread isExecuting]) {
+        if (_networkThread && _networkThreadRunning) {
             [self performSelector:@selector(cancelAndTeardownOnNetworkThread) onThread:_networkThread withObject:nil waitUntilDone:NO];
         }
     }
@@ -273,6 +280,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
             BOOL keepRunning = NO;
             @synchronized(self) {
                 keepRunning = _shouldReconnect || (_inputStream != nil) || (_outputStream != nil);
+                if (!keepRunning) _networkThreadRunning = NO;
             }
             if (!keepRunning) break;
             @autoreleasepool {
@@ -312,6 +320,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         _handshakeComplete = NO;
         _isConnected = NO;
         _pendingWriteBytes = 0;
+        _reservedWriteBytes = 0;
     }
     [_readBuffer setLength:0];
     [_writeBuffer setLength:0];
@@ -442,24 +451,37 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     NSThread *netThread = nil;
     @synchronized(self) {
         if (!_isConnected || !_networkThread || ![_networkThread isExecuting]) return NO;
-        if (_pendingWriteBytes >= kPAMaxWriteBufferBytes) return NO;
         targetGen = _connectionGen;
         netThread = [[_networkThread retain] autorelease];
     }
 
-    NSError *err = nil;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:0 error:&err];
-    if (!jsonData || err) return NO;
-
-    NSData *frame = [self buildFrameWithOpcode:0x1 payload:jsonData];
-    if (!frame) return NO;
-
     NSDictionary *item = [NSDictionary dictionaryWithObjectsAndKeys:
-                          frame, @"frame",
+                          jsonObject, @"json",
                           @(targetGen), @"gen",
                           nil];
-    [self performSelector:@selector(enqueueFrameItemOnNetworkThread:) onThread:netThread withObject:item waitUntilDone:NO];
+    [self performSelector:@selector(enqueueJSONItemOnNetworkThread:) onThread:netThread withObject:item waitUntilDone:NO];
     return YES;
+}
+
+- (void)enqueueJSONItemOnNetworkThread:(NSDictionary *)item {
+    NSData *jsonData = nil;
+    NSDictionary *jsonObject = [item objectForKey:@"json"];
+    NSUInteger targetGen = [[item objectForKey:@"gen"] unsignedIntegerValue];
+    if (!jsonObject) return;
+
+    NSError *err = nil;
+    jsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:0 error:&err];
+    if (!jsonData || err) return;
+    if ([jsonData length] > kPAMaxFramePayloadBytes) return;
+
+    NSData *frame = [self buildFrameWithOpcode:0x1 payload:jsonData];
+    if (!frame) return;
+
+    NSDictionary *queueItem = [NSDictionary dictionaryWithObjectsAndKeys:
+                               frame, @"frame",
+                               @(targetGen), @"gen",
+                               nil];
+    [self enqueueFrameItemOnNetworkThread:queueItem];
 }
 
 - (void)enqueueFrameItemOnNetworkThread:(NSDictionary *)item {
@@ -470,10 +492,11 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         if (targetGen != _connectionGen || targetGen != _activeStreamGen || !_isConnected) {
             return;
         }
-        if ([_writeBuffer length] + [frame length] > kPAMaxWriteBufferBytes) {
+        if ([_writeBuffer length] + _reservedWriteBytes + [frame length] > kPAMaxWriteBufferBytes) {
             [self handleDisconnectWithMessage:@"write_buffer_overflow" forGeneration:targetGen];
             return;
         }
+        _reservedWriteBytes += [frame length];
         [_writeBuffer appendData:frame];
         _pendingWriteBytes = [_writeBuffer length];
     }
@@ -751,7 +774,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         id<PAEdgeWebSocketClientDelegate> del = nil;
                         @synchronized(self) {
-                            if (streamGen == _connectionGen && _isConnected) {
+                            if (streamGen == _connectionGen) {
                                 del = _delegate;
                             }
                         }
