@@ -466,6 +466,7 @@ class DeskCompanion:
             return {"status": "error", "error": "audio_recording_failed", "details": rec_res, "transcript": ""}
 
         audio_path = rec_res["local_file"]
+        transcript = ""
         try:
             try:
                 transcript = self.brain.transcribe_audio(audio_path)
