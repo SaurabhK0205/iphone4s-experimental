@@ -581,7 +581,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     if ([lines count] == 0) return NO;
 
     NSString *statusLine = [lines objectAtIndex:0];
-    if (![statusLine hasPrefix:@"HTTP/1.1 101 "] && ![statusLine isEqualToString:@"HTTP/1.1 101"]) return NO;
+    if (![statusLine hasPrefix:@"HTTP/1.1 101 "]) return NO;
 
     NSString *acceptValue = nil;
     for (NSUInteger i = 1; i < [lines count]; i++) {

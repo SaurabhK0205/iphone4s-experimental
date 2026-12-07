@@ -252,7 +252,7 @@ function normalizeTarsAction(rawText) {
   }
 
   const torch = parsed.torch === true ||
-    (typeof parsed.torch === "string" && parsed.torch.trim().toLowerCase() === "true");
+    (typeof parsed.torch === "string" && ["true", "1", "on", "yes"].includes(parsed.torch.trim().toLowerCase()));
   const haptic = parsed.haptic === "pulse" || parsed.haptic === "double" ? parsed.haptic : null;
   const rawCam = typeof parsed.capture_camera === "string" ? parsed.capture_camera.trim().toLowerCase() : "";
   const captureCamera = rawCam === "front" || rawCam === "back" || rawCam === "both" ? rawCam : null;
