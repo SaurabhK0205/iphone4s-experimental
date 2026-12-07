@@ -334,8 +334,32 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
   const url = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments`;
+  const marker = `<!-- tars-audit:${Buffer.from(`${body.length}:${body.slice(0, 48)}:${body.slice(-48)}`).toString('base64url').slice(0, 32)} -->`;
+  const markedBody = body.includes('<!-- tars-audit:') ? body : `${body}\n\n${marker}`;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
+      if (attempt > 1) {
+        try {
+          const checkRes = await fetch(`${url}?per_page=20&direction=desc`, {
+            headers: {
+              Authorization: `Bearer ${githubToken}`,
+              Accept: 'application/vnd.github.v3+json',
+              'User-Agent': 'PhysicalAgent-CI',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (checkRes.ok) {
+            const existing = await checkRes.json();
+            if (Array.isArray(existing) && existing.some((c) => typeof c?.body === 'string' && c.body.includes(marker))) {
+              console.log(`Audit comment already present on PR #${prNumber}; skipping duplicate POST.`);
+              return true;
+            }
+          }
+        } catch {
+          // Proceed with retry if pre-check fails
+        }
+      }
+
       const ghRes = await fetch(url, {
         method: 'POST',
         headers: {
@@ -344,7 +368,7 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
           'User-Agent': 'PhysicalAgent-CI',
         },
         signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({ body }),
+        body: JSON.stringify({ body: markedBody }),
       });
 
       if (ghRes.ok) {
@@ -355,11 +379,11 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
       const errorText = await ghRes.text();
       console.warn(`GitHub API error posting comment (attempt ${attempt}/${maxAttempts}, HTTP ${ghRes.status}):`, errorText);
 
-      const isTransient = ghRes.status === 429;
+      const isTransient = ghRes.status === 429 || ghRes.status >= 500;
       if (!isTransient || attempt === maxAttempts) return false;
     } catch (err) {
       console.warn(`Network error posting comment (attempt ${attempt}/${maxAttempts}):`, err.message || err);
-      return false;
+      if (attempt === maxAttempts) return false;
     }
 
     const backoffMs = Math.min(2000 * Math.pow(2, attempt - 1), 16000);

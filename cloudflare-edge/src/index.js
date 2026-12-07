@@ -1070,6 +1070,7 @@ export class TarsSession extends DurableObject {
   async getSessionId() {
     if (this._sessionId) return this._sessionId;
     const stored = await this.ctx.storage.get("session_id");
+    // Stored session_id is already normalized in fetch()
     this._sessionId = stored || normalizeSessionId(this.ctx.id?.name);
     return this._sessionId;
   }
