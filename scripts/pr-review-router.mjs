@@ -229,7 +229,11 @@ export async function callOpenAICompatibleStream({
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.body || (contentType.includes('application/json') && !contentType.includes('text/event-stream'))) {
       const data = await response.json();
-      const msg = data?.choices?.[0]?.message;
+      const choice = data?.choices?.[0];
+      if (choice?.finish_reason === 'length') {
+        throw new Error('Provider truncated JSON response (finish_reason=length)');
+      }
+      const msg = choice?.message;
       const raw = msg?.content || msg?.reasoning_content || '';
       return stripThinkBlocks(raw);
     }
