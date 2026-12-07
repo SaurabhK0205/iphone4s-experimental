@@ -1047,9 +1047,14 @@ async function saveIdentityUpdates(env, updates, sessionId = DEFAULT_SESSION_ID)
   }
 
   if (memories === null || preferences === null) {
-    const fallbackStore = await loadIdentityStore(env, sessionId);
-    if (memories === null) memories = fallbackStore.memories;
-    if (preferences === null) preferences = fallbackStore.preferences;
+    try {
+      const fallbackStore = await loadIdentityStore(env, sessionId);
+      if (memories === null) memories = fallbackStore.memories;
+      if (preferences === null) preferences = fallbackStore.preferences;
+    } catch {
+      if (memories === null) memories = [];
+      if (preferences === null) preferences = {};
+    }
   }
   return { personality, memories, preferences };
 }
@@ -1065,7 +1070,7 @@ export class TarsSession extends DurableObject {
   async getSessionId() {
     if (this._sessionId) return this._sessionId;
     const stored = await this.ctx.storage.get("session_id");
-    this._sessionId = normalizeSessionId(stored || this.ctx.id?.name);
+    this._sessionId = stored || normalizeSessionId(this.ctx.id?.name);
     return this._sessionId;
   }
 

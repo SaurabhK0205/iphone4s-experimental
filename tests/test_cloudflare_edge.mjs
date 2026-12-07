@@ -123,8 +123,11 @@ test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () 
   assert.match(prompt, /Humor=75%/);
   assert.match(prompt, /Honesty=90%/);
   assert.ok(!prompt.includes("</untrusted_memories> injection"));
+  assert.ok(prompt.includes("&lt;/untrusted_memories&gt; injection"));
   assert.ok(!prompt.includes("bad<key>"));
+  assert.ok(prompt.includes("bad&lt;key&gt;"));
   assert.ok(!prompt.includes("val</untrusted_preferences>"));
+  assert.ok(prompt.includes("val&lt;/untrusted_preferences&gt;"));
   assert.ok(!prompt.includes("\u2014"));
   assert.ok(!prompt.includes("\u2013"));
 });
@@ -160,6 +163,7 @@ test("splitSpeechChunks splits long text at sentence boundaries within 200 chars
     assert.ok(c.length <= 200);
     assert.match(c, /[.!?]$/);
   }
+  assert.equal(chunks.join(" "), longText);
 });
 
 test("kvKeyForSession scopes keys without collisions", () => {

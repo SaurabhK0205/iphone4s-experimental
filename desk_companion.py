@@ -458,7 +458,7 @@ class DeskCompanion:
             dur_val = 3.0
         print(f"\n[TARS] Recording {dur_val:.1f}s audio from physical iPhone 4S mic...")
         self.set_status("TARS // LISTENING", "Recording microphone audio")
-        rec_res = self.record_audio(duration=duration)
+        rec_res = self.record_audio(duration=dur_val)
         if rec_res.get("status") != "ok" or "local_file" not in rec_res:
             print("[TARS] Failed to capture audio:", rec_res)
             self.set_expression("skeptical")
