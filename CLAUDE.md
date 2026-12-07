@@ -74,8 +74,9 @@ clang -target armv7-apple-ios6.0 \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework AVFoundation -framework AudioToolbox \
   -framework CoreMedia -framework CoreVideo -framework CoreMotion \
+  -framework Security \
   -Wl,-e,_start \
-  test_native/start.s PhysicalAgent/main.m \
+  test_native/start.s PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
   -o PhysicalAgent/PhysicalAgent_raw
 
 # 2. Patch Mach-O header (LC_MAIN -> LC_UNIXTHREAD)
@@ -100,3 +101,15 @@ ssh iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tm
 7. **No Tight Polling Loops**: Never sleep-loop on socket connections without backoff.
 8. **No Secrets in Git**: Never commit `.ssh` keys or API credentials.
 9. **Author Identity**: All commits must be authored by `saurabhk0205 <saurabhk0205@gmail.com>`.
+
+---
+
+## 6. Automated PR Reviews (Sourcery & Zero-Unresolved-Comments Gate)
+
+Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
+
+**Zero Unresolved Comments Policy (MANDATORY):**
+1. **No PR may be merged until every comment, inline thread, and summary/check-output finding from all configured AI reviewers (CodeRabbit, Sourcery, Cubic, Qodo, Gemini, NVIDIA Nemotron) is addressed**, regardless of severity (critical, major, minor, low, or nit).
+2. **All Active Checks Must Pass**: All active CI and reviewer checks must complete successfully before merge (if a hosted app is explicitly skipped due to OSS rate limits, all other active checks must pass).
+3. **Repeat After Every Push**: Whenever a commit is pushed to fix comments, wait for all re-triggered checks and new review comments to appear, inspect them, resolve fixed threads after verifying, and repeat the fix-and-wait loop until zero unresolved comments remain and all active checks pass.
+4. **Never merge while any check, review, or re-review is still running.**

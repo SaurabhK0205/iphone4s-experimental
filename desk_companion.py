@@ -452,9 +452,17 @@ class DeskCompanion:
     def listen_and_think(self, duration=3.0, with_vision=False):
         """Records physical audio from iPhone 4S mic, executes multi-cloud TARS cognition,
         and triggers synchronized physical action and speech output."""
-        print(f"\n[TARS] Recording {duration:.1f}s audio from physical iPhone 4S mic...")
+        try:
+            dur_val = float(duration)
+            if not math.isfinite(dur_val):
+                dur_val = 3.0
+            else:
+                dur_val = max(0.5, min(30.0, dur_val))
+        except (TypeError, ValueError):
+            dur_val = 3.0
+        print(f"\n[TARS] Recording {dur_val:.1f}s audio from physical iPhone 4S mic...")
         self.set_status("TARS // LISTENING", "Recording microphone audio")
-        rec_res = self.record_audio(duration=duration)
+        rec_res = self.record_audio(duration=dur_val)
         if rec_res.get("status") != "ok" or "local_file" not in rec_res:
             print("[TARS] Failed to capture audio:", rec_res)
             self.set_expression("skeptical")
@@ -462,24 +470,32 @@ class DeskCompanion:
             return {"status": "error", "error": "audio_recording_failed", "details": rec_res, "transcript": ""}
 
         audio_path = rec_res["local_file"]
+        transcript = ""
         try:
-            transcript = self.brain.transcribe_audio(audio_path)
-            print(f"[TARS Hearing] Transcript: '{transcript}'")
-        except Exception as e:
-            print(f"[TARS Hearing] Transcription error: {e}")
-            if not with_vision:
-                self.set_expression("skeptical")
+            try:
+                transcript = self.brain.transcribe_audio(audio_path)
+                print(f"[TARS Hearing] Transcript: '{transcript}'")
+            except Exception as e:
+                print(f"[TARS Hearing] Transcription error: {e}")
+                if not with_vision:
+                    self.set_expression("skeptical")
+                    self.set_status("PHYSICAL AGENT // ONLINE", "Awaiting input")
+                    return {"status": "error", "error": "transcription_failed", "details": str(e), "transcript": ""}
+                transcript = ""
+
+            if not transcript and not with_vision:
+                print("[TARS] No audible speech detected.")
+                self.set_expression("neutral")
                 self.set_status("PHYSICAL AGENT // ONLINE", "Awaiting input")
-                return {"status": "error", "error": "transcription_failed", "details": str(e), "transcript": ""}
-            transcript = ""
+                return {"status": "silent", "transcript": ""}
 
-        if not transcript and not with_vision:
-            print("[TARS] No audible speech detected.")
-            self.set_expression("neutral")
-            self.set_status("PHYSICAL AGENT // ONLINE", "Awaiting input")
-            return {"status": "silent", "transcript": ""}
-
-        return self._run_tars_turn(prompt=transcript, with_vision=with_vision)
+            return self._run_tars_turn(prompt=transcript, with_vision=with_vision)
+        finally:
+            try:
+                if audio_path and os.path.exists(audio_path):
+                    os.remove(audio_path)
+            except OSError:
+                pass
 
     def interact(self, prompt, with_vision=False):
         """Executes a direct text reasoning turn with multi-cloud TARS brain without audio recording."""
@@ -503,7 +519,14 @@ class DeskCompanion:
         self.set_expression("thinking")
         self.set_status("TARS // THINKING", prompt[:30] if prompt else "Visual scene")
 
-        action = self.brain.think_and_act(transcript=prompt, front_image_path=front_path)
+        try:
+            action = self.brain.think_and_act(transcript=prompt, front_image_path=front_path)
+        finally:
+            try:
+                if front_path and os.path.exists(front_path):
+                    os.remove(front_path)
+            except OSError:
+                pass
         if action.get("_fallback"):
             action["status"] = "fallback"
         else:
@@ -535,7 +558,9 @@ class DeskCompanion:
 
         # 2. Expression Framing (set expression preset before applying fine gaze offset)
         expression = action.get("expression", "neutral")
-        self.set_expression(expression)
+        expr_res = self.set_expression(expression)
+        if isinstance(expr_res, dict) and ("error" in expr_res or expr_res.get("status") not in ("ok", None)):
+            device_errors.append(f"expression: {expr_res.get('error', 'unconfirmed')}")
 
         # 3. Look at target (applies gaze target on top of the established expression)
         look_at = action.get("look_at")
