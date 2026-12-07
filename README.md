@@ -97,8 +97,9 @@ clang -target armv7-apple-ios6.0 \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework AVFoundation -framework AudioToolbox \
   -framework CoreMedia -framework CoreVideo -framework CoreMotion \
+  -framework Security \
   -Wl,-e,_start \
-  test_native/start.s PhysicalAgent/main.m \
+  test_native/start.s PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
   -o PhysicalAgent/PhysicalAgent_raw
 
 python3 tools/fix_macho_ios6.py PhysicalAgent/PhysicalAgent_raw PhysicalAgent/PhysicalAgent

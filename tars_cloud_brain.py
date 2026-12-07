@@ -906,18 +906,21 @@ class TarsCloudBrain:
             except (ValueError, TypeError):
                 look_at = [0.0, 0.0]
 
-        torch_raw = action.get("torch", False)
-        if isinstance(torch_raw, str):
-            torch = torch_raw.strip().lower() in ("true", "1", "on", "yes")
-        elif isinstance(torch_raw, bool):
-            torch = torch_raw
-        elif isinstance(torch_raw, (int, float)):
-            torch = bool(torch_raw)
+        if "torch" in action and action.get("torch") is not None:
+            torch_raw = action.get("torch")
+            if isinstance(torch_raw, str):
+                torch = torch_raw.strip().lower() in ("true", "1", "on", "yes")
+            elif isinstance(torch_raw, bool):
+                torch = torch_raw
+            elif isinstance(torch_raw, (int, float)):
+                torch = bool(torch_raw)
+            else:
+                torch = False
         else:
-            torch = False
+            torch = None
         haptic = action.get("haptic")
         if haptic not in ("pulse", "double", None):
-            haptic = "pulse" if haptic else None
+            haptic = None
 
         return {
             "speech": speech,

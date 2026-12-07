@@ -5,6 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 export function stripThinkBlocks(text) {
   if (typeof text !== 'string') return '';
@@ -77,7 +78,7 @@ export function extractVerdict(text) {
   return { verdict: single, reason: null };
 }
 
-export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
+export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
   try {
     const eventName = process.env.GITHUB_EVENT_NAME || 'pull_request';
     if (eventName !== 'pull_request_target') {
@@ -92,17 +93,29 @@ export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
     // Fall back to GitHub API below
   }
 
-  return fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`, {
-    headers: {
-      Authorization: `Bearer ${githubToken}`,
-      Accept: 'application/vnd.github.v3+json',
-      'User-Agent': 'PhysicalAgent-CI',
-    },
-    signal: AbortSignal.timeout(15000),
-  })
-    .then((res) => (res.ok ? res.json() : []))
-    .then((items) => (Array.isArray(items) ? items.map((i) => i.filename).filter(Boolean) : []))
-    .catch(() => []);
+  const allFiles = [];
+  for (let page = 1; page <= 30; page++) {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`, {
+        headers: {
+          Authorization: `Bearer ${githubToken}`,
+          Accept: 'application/vnd.github.v3+json',
+          'User-Agent': 'PhysicalAgent-CI',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) break;
+      const items = await res.json();
+      if (!Array.isArray(items) || items.length === 0) break;
+      for (const item of items) {
+        if (item?.filename) allFiles.push(item.filename);
+      }
+      if (items.length < 100) break;
+    } catch {
+      break;
+    }
+  }
+  return allFiles;
 }
 
 export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars = 300000 }) {
@@ -226,6 +239,7 @@ export async function callOpenAICompatibleStream({
     let sseBuffer = '';
     let contentText = '';
     let reasoningText = '';
+    let finishReason = null;
 
     try {
       while (true) {
@@ -250,7 +264,11 @@ export async function callOpenAICompatibleStream({
           } catch {
             continue;
           }
-          const delta = chunk?.choices?.[0]?.delta;
+          const choice = chunk?.choices?.[0];
+          if (typeof choice?.finish_reason === 'string') {
+            finishReason = choice.finish_reason;
+          }
+          const delta = choice?.delta;
           if (typeof delta?.content === 'string') {
             contentText += delta.content;
           }
@@ -263,6 +281,9 @@ export async function callOpenAICompatibleStream({
       reader.cancel().catch(() => {});
     }
 
+    if (finishReason === 'length') {
+      throw new Error('Provider truncated stream response (finish_reason=length)');
+    }
     const strippedContent = stripThinkBlocks(contentText);
     if (strippedContent) return strippedContent;
     return stripThinkBlocks(reasoningText);
@@ -314,8 +335,33 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
   const url = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments`;
+  const marker = `<!-- tars-audit:${createHash('sha256').update(body).digest('hex').slice(0, 24)} -->`;
+  const markedBody = body.includes('<!-- tars-audit:') ? body : `${body}\n\n${marker}`;
+  const attemptStartIso = new Date(Date.now() - 60 * 1000).toISOString();
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
+      if (attempt > 1) {
+        try {
+          const checkRes = await fetch(`${url}?per_page=100&since=${encodeURIComponent(attemptStartIso)}`, {
+            headers: {
+              Authorization: `Bearer ${githubToken}`,
+              Accept: 'application/vnd.github.v3+json',
+              'User-Agent': 'PhysicalAgent-CI',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (checkRes.ok) {
+            const existing = await checkRes.json();
+            if (Array.isArray(existing) && existing.some((c) => typeof c?.body === 'string' && c.body.includes(marker))) {
+              console.log(`Audit comment already present on PR #${prNumber}; skipping duplicate POST.`);
+              return true;
+            }
+          }
+        } catch {
+          // Proceed with retry if pre-check fails
+        }
+      }
+
       const ghRes = await fetch(url, {
         method: 'POST',
         headers: {
@@ -324,7 +370,7 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
           'User-Agent': 'PhysicalAgent-CI',
         },
         signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({ body }),
+        body: JSON.stringify({ body: markedBody }),
       });
 
       if (ghRes.ok) {

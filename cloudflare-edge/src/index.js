@@ -154,6 +154,10 @@ function jsonResponse(payload, status = 200) {
   });
 }
 
+function escapePromptTags(text) {
+  return String(text || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 function buildSystemPrompt(personality, context = {}) {
   const p = clampPersonalityObject(personality, DEFAULT_PERSONALITY);
   const mood = context.mood || defaultMoodForPersonality(p);
@@ -163,11 +167,11 @@ function buildSystemPrompt(personality, context = {}) {
   const preferences = context.preferences && typeof context.preferences === "object" ? context.preferences : {};
 
   const memoryLines = memories.length > 0
-    ? memories.map((m) => `- ${rejectEmDashes(String(m.summary || ""))}`).join("\n")
+    ? memories.map((m) => `- ${escapePromptTags(rejectEmDashes(String(m.summary || "")))}`).join("\n")
     : "- None yet.";
   const prefEntries = Object.entries(preferences).slice(0, 8);
   const prefLines = prefEntries.length > 0
-    ? prefEntries.map(([k, v]) => `- ${k}: ${rejectEmDashes(String(v))}`).join("\n")
+    ? prefEntries.map(([k, v]) => `- ${escapePromptTags(k)}: ${escapePromptTags(rejectEmDashes(String(v)))}`).join("\n")
     : "- None learned yet.";
 
   return (
@@ -247,7 +251,8 @@ function normalizeTarsAction(rawText) {
     }
   }
 
-  const torch = Boolean(parsed.torch);
+  const torch = parsed.torch === true ||
+    (typeof parsed.torch === "string" && ["true", "1", "on", "yes"].includes(parsed.torch.trim().toLowerCase()));
   const haptic = parsed.haptic === "pulse" || parsed.haptic === "double" ? parsed.haptic : null;
   const rawCam = typeof parsed.capture_camera === "string" ? parsed.capture_camera.trim().toLowerCase() : "";
   const captureCamera = rawCam === "front" || rawCam === "back" || rawCam === "both" ? rawCam : null;
@@ -864,11 +869,25 @@ async function thinkGemini(env, systemPrompt, history, transcript, frontImageB64
 
 const DEFAULT_SESSION_ID = "iphone4s-primary";
 
+function shortHashHex(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
 function normalizeSessionId(sessionId) {
   const raw = typeof sessionId === "string" ? sessionId.trim() : "";
   if (!raw) return DEFAULT_SESSION_ID;
   const encoded = encodeURIComponent(raw).replace(/:/g, "%3A");
-  return encoded.slice(0, 128) || DEFAULT_SESSION_ID;
+  if (encoded.length <= 128) return encoded || DEFAULT_SESSION_ID;
+  return `${encoded.slice(0, 111)}_${shortHashHex(encoded)}`;
 }
 
 function kvKeyForSession(sessionId, key) {
@@ -879,6 +898,14 @@ async function kvGetWithLegacyFallback(env, sessionId, key) {
   if (!env?.TARS_STATE) return null;
   const scoped = await env.TARS_STATE.get(kvKeyForSession(sessionId, key), "json");
   if (scoped !== null && scoped !== undefined) return scoped;
+  const raw = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (raw) {
+    const legacyTruncated = encodeURIComponent(raw).replace(/:/g, "%3A").slice(0, 128);
+    if (legacyTruncated && legacyTruncated !== normalizeSessionId(raw)) {
+      const legacyVal = await env.TARS_STATE.get(`${legacyTruncated}:${key}`, "json");
+      if (legacyVal !== null && legacyVal !== undefined) return legacyVal;
+    }
+  }
   if (normalizeSessionId(sessionId) === DEFAULT_SESSION_ID) {
     return env.TARS_STATE.get(key, "json");
   }
@@ -1028,9 +1055,14 @@ async function saveIdentityUpdates(env, updates, sessionId = DEFAULT_SESSION_ID)
   }
 
   if (memories === null || preferences === null) {
-    const fallbackStore = await loadIdentityStore(env, sessionId);
-    if (memories === null) memories = fallbackStore.memories;
-    if (preferences === null) preferences = fallbackStore.preferences;
+    try {
+      const fallbackStore = await loadIdentityStore(env, sessionId);
+      if (memories === null) memories = fallbackStore.memories;
+      if (preferences === null) preferences = fallbackStore.preferences;
+    } catch {
+      if (memories === null) memories = [];
+      if (preferences === null) preferences = {};
+    }
   }
   return { personality, memories, preferences };
 }
@@ -1046,7 +1078,8 @@ export class TarsSession extends DurableObject {
   async getSessionId() {
     if (this._sessionId) return this._sessionId;
     const stored = await this.ctx.storage.get("session_id");
-    this._sessionId = normalizeSessionId(stored || this.ctx.id?.name);
+    // Stored session_id is already normalized in fetch()
+    this._sessionId = stored || normalizeSessionId(this.ctx.id?.name);
     return this._sessionId;
   }
 
@@ -1291,8 +1324,10 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "set_personality") {
-      const personality = await savePersonality(this.env, msg, sessionId);
-      ws.send(JSON.stringify({ type: "personality_updated", personality }));
+      const updated = await this.ctx.blockConcurrencyWhile(() =>
+        saveIdentityUpdates(this.env, { personality: msg }, sessionId)
+      );
+      ws.send(JSON.stringify({ type: "personality_updated", personality: updated.personality }));
       return;
     }
 
@@ -1394,7 +1429,7 @@ export class TarsSession extends DurableObject {
           memories: relevantMemories,
           preferences,
         });
-        const history = ((await this.ctx.storage.get("history")) || []).slice(-MAX_HISTORY_TURNS);
+        const history = ((await this.ctx.storage.get("history")) || []).slice(-(MAX_HISTORY_TURNS * 2));
 
         const hasVision = Boolean(frontB64 || backB64);
         const tiers = hasVision
@@ -1457,7 +1492,7 @@ export class TarsSession extends DurableObject {
               ...history,
               { role: "user", content: transcript },
               { role: "assistant", content: result.action.speech },
-            ].slice(-MAX_HISTORY_TURNS);
+            ].slice(-(MAX_HISTORY_TURNS * 2));
           }
           await this.ctx.storage.put("history", nextHistory);
         }
@@ -1628,7 +1663,8 @@ export default {
     }
 
     if (url.pathname === "/personality") {
-      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
+      const rawSession = url.searchParams.get("session") || request.headers.get("X-Tars-Session") || DEFAULT_SESSION_ID;
+      const sessionId = normalizeSessionId(rawSession);
       if (request.method === "GET") {
         const personality = await loadPersonality(env, sessionId);
         return jsonResponse({ status: "ok", session: sessionId, personality });
@@ -1637,7 +1673,7 @@ export default {
         const id = env.TARS_SESSION.idFromName(sessionId);
         const stub = env.TARS_SESSION.get(id);
         const fwdUrl = new URL("/internal/identity", request.url);
-        fwdUrl.searchParams.set("session", sessionId);
+        fwdUrl.searchParams.set("session", rawSession);
         const bodyText = await request.text();
         let parsedBody = null;
         try {
@@ -1657,7 +1693,8 @@ export default {
 
     if (url.pathname === "/identity") {
       // Protected by isAuthorized(request, env) check above
-      const sessionId = normalizeSessionId(url.searchParams.get("session") || request.headers.get("X-Tars-Session"));
+      const rawSession = url.searchParams.get("session") || request.headers.get("X-Tars-Session") || DEFAULT_SESSION_ID;
+      const sessionId = normalizeSessionId(rawSession);
       if (request.method === "GET") {
         const store = await loadIdentityStore(env, sessionId);
         return jsonResponse({
@@ -1673,7 +1710,7 @@ export default {
         const id = env.TARS_SESSION.idFromName(sessionId);
         const stub = env.TARS_SESSION.get(id);
         const fwdUrl = new URL("/internal/identity", request.url);
-        fwdUrl.searchParams.set("session", sessionId);
+        fwdUrl.searchParams.set("session", rawSession);
         return stub.fetch(new Request(fwdUrl.toString(), request));
       }
       return jsonResponse({ error: "method_not_allowed" }, 405);
