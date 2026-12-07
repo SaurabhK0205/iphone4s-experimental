@@ -5,6 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 export function stripThinkBlocks(text) {
   if (typeof text !== 'string') return '';
@@ -334,13 +335,14 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
   const url = `https://api.github.com/repos/${repo}/issues/${prNumber}/comments`;
-  const marker = `<!-- tars-audit:${Buffer.from(`${body.length}:${body.slice(0, 48)}:${body.slice(-48)}`).toString('base64url').slice(0, 32)} -->`;
+  const marker = `<!-- tars-audit:${createHash('sha256').update(body).digest('hex').slice(0, 24)} -->`;
   const markedBody = body.includes('<!-- tars-audit:') ? body : `${body}\n\n${marker}`;
+  const attemptStartIso = new Date(Date.now() - 60 * 1000).toISOString();
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       if (attempt > 1) {
         try {
-          const checkRes = await fetch(`${url}?per_page=20&direction=desc`, {
+          const checkRes = await fetch(`${url}?per_page=100&since=${encodeURIComponent(attemptStartIso)}`, {
             headers: {
               Authorization: `Bearer ${githubToken}`,
               Accept: 'application/vnd.github.v3+json',

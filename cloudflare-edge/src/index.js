@@ -898,6 +898,14 @@ async function kvGetWithLegacyFallback(env, sessionId, key) {
   if (!env?.TARS_STATE) return null;
   const scoped = await env.TARS_STATE.get(kvKeyForSession(sessionId, key), "json");
   if (scoped !== null && scoped !== undefined) return scoped;
+  const raw = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (raw) {
+    const legacyTruncated = encodeURIComponent(raw).replace(/:/g, "%3A").slice(0, 128);
+    if (legacyTruncated && legacyTruncated !== normalizeSessionId(raw)) {
+      const legacyVal = await env.TARS_STATE.get(`${legacyTruncated}:${key}`, "json");
+      if (legacyVal !== null && legacyVal !== undefined) return legacyVal;
+    }
+  }
   if (normalizeSessionId(sessionId) === DEFAULT_SESSION_ID) {
     return env.TARS_STATE.get(key, "json");
   }

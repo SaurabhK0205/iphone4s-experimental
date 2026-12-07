@@ -453,7 +453,11 @@ class DeskCompanion:
         """Records physical audio from iPhone 4S mic, executes multi-cloud TARS cognition,
         and triggers synchronized physical action and speech output."""
         try:
-            dur_val = max(0.5, min(30.0, float(duration)))
+            dur_val = float(duration)
+            if not math.isfinite(dur_val):
+                dur_val = 3.0
+            else:
+                dur_val = max(0.5, min(30.0, dur_val))
         except (TypeError, ValueError):
             dur_val = 3.0
         print(f"\n[TARS] Recording {dur_val:.1f}s audio from physical iPhone 4S mic...")
