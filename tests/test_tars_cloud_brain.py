@@ -832,6 +832,7 @@ class TestTarsCloudBrain(unittest.TestCase):
         companion.set_expression("neutral", duration=float("nan"))
         companion._send_cmd.assert_called_with({"command": "expression", "name": "neutral", "duration": 0.28})
 
+        companion._send_cmd.reset_mock()
         companion.set_expression("neutral", duration=-1.0)
         companion._send_cmd.assert_called_with({"command": "expression", "name": "neutral", "duration": 0.28})
 

@@ -365,6 +365,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     [_outputStream open];
     [self enqueueHandshakeWithConfig:config];
 
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkHandshakeTimeoutForGenNumber:) object:@(targetGen)];
     [self performSelector:@selector(checkHandshakeTimeoutForGenNumber:) withObject:@(targetGen) afterDelay:kPAUpgradeTimeoutSeconds];
 }
 
@@ -526,6 +527,9 @@ static NSData *PABase64DecodeString(NSString *b64String) {
 
 - (void)stream:(NSStream *)aStream handleEvent:(NSStreamEvent)eventCode {
     @autoreleasepool {
+        if (aStream != _inputStream && aStream != _outputStream) {
+            return;
+        }
         NSUInteger streamGen = 0;
         @synchronized(self) {
             streamGen = _activeStreamGen;
@@ -577,7 +581,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     if ([lines count] == 0) return NO;
 
     NSString *statusLine = [lines objectAtIndex:0];
-    if (![statusLine hasPrefix:@"HTTP/1.1 101"]) return NO;
+    if (![statusLine hasPrefix:@"HTTP/1.1 101 "] && ![statusLine isEqualToString:@"HTTP/1.1 101"]) return NO;
 
     NSString *acceptValue = nil;
     for (NSUInteger i = 1; i < [lines count]; i++) {
@@ -692,8 +696,12 @@ static NSData *PABase64DecodeString(NSString *b64String) {
             [self handleDisconnectWithMessage:@"server_closed" forGeneration:streamGen];
             return;
         } else if (opcode == 0x9) {
+            if (!fin || [payload length] > 125) {
+                [self handleDisconnectWithMessage:@"protocol_error_control_frame" forGeneration:streamGen];
+                return;
+            }
             NSData *pong = [self buildFrameWithOpcode:0xA payload:payload];
-            if (pong) {
+            if (pong && [_writeBuffer length] + [pong length] <= kPAMaxWriteBufferBytes) {
                 [_writeBuffer appendData:pong];
                 [self flushWriteBuffer];
             }

@@ -77,7 +77,7 @@ export function extractVerdict(text) {
   return { verdict: single, reason: null };
 }
 
-export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
+export async function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
   try {
     const eventName = process.env.GITHUB_EVENT_NAME || 'pull_request';
     if (eventName !== 'pull_request_target') {
@@ -92,17 +92,29 @@ export function fetchChangedFiles({ repo, prNumber, baseRef, githubToken }) {
     // Fall back to GitHub API below
   }
 
-  return fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100`, {
-    headers: {
-      Authorization: `Bearer ${githubToken}`,
-      Accept: 'application/vnd.github.v3+json',
-      'User-Agent': 'PhysicalAgent-CI',
-    },
-    signal: AbortSignal.timeout(15000),
-  })
-    .then((res) => (res.ok ? res.json() : []))
-    .then((items) => (Array.isArray(items) ? items.map((i) => i.filename).filter(Boolean) : []))
-    .catch(() => []);
+  const allFiles = [];
+  for (let page = 1; page <= 10; page++) {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`, {
+        headers: {
+          Authorization: `Bearer ${githubToken}`,
+          Accept: 'application/vnd.github.v3+json',
+          'User-Agent': 'PhysicalAgent-CI',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) break;
+      const items = await res.json();
+      if (!Array.isArray(items) || items.length === 0) break;
+      for (const item of items) {
+        if (item?.filename) allFiles.push(item.filename);
+      }
+      if (items.length < 100) break;
+    } catch {
+      break;
+    }
+  }
+  return allFiles;
 }
 
 export async function fetchPrDiff({ repo, prNumber, baseRef, githubToken, maxDiffChars = 300000 }) {
@@ -226,6 +238,7 @@ export async function callOpenAICompatibleStream({
     let sseBuffer = '';
     let contentText = '';
     let reasoningText = '';
+    let finishReason = null;
 
     try {
       while (true) {
@@ -250,7 +263,11 @@ export async function callOpenAICompatibleStream({
           } catch {
             continue;
           }
-          const delta = chunk?.choices?.[0]?.delta;
+          const choice = chunk?.choices?.[0];
+          if (typeof choice?.finish_reason === 'string') {
+            finishReason = choice.finish_reason;
+          }
+          const delta = choice?.delta;
           if (typeof delta?.content === 'string') {
             contentText += delta.content;
           }
@@ -263,6 +280,9 @@ export async function callOpenAICompatibleStream({
       reader.cancel().catch(() => {});
     }
 
+    if (finishReason === 'length') {
+      throw new Error('Provider truncated stream response (finish_reason=length)');
+    }
     const strippedContent = stripThinkBlocks(contentText);
     if (strippedContent) return strippedContent;
     return stripThinkBlocks(reasoningText);
@@ -335,11 +355,11 @@ export async function postCommentWithRetry({ repo, prNumber, githubToken, body, 
       const errorText = await ghRes.text();
       console.warn(`GitHub API error posting comment (attempt ${attempt}/${maxAttempts}, HTTP ${ghRes.status}):`, errorText);
 
-      const isTransient = ghRes.status === 429 || ghRes.status >= 500;
+      const isTransient = ghRes.status === 429;
       if (!isTransient || attempt === maxAttempts) return false;
     } catch (err) {
       console.warn(`Network error posting comment (attempt ${attempt}/${maxAttempts}):`, err.message || err);
-      if (attempt === maxAttempts) return false;
+      return false;
     }
 
     const backoffMs = Math.min(2000 * Math.pow(2, attempt - 1), 16000);

@@ -73,7 +73,7 @@ Adapted from the production standards of `reeler` (`instagram-saved-reels`):
    - **PRs always target `staging`**: Open topic pull requests against `staging` for all features, fixes, UI updates, and toolchain changes.
    - **Promotion to `main`**: Once changes are merged and thoroughly verified on `staging` (including physical hardware testing on iPhone 4S), open a promotion PR from `staging` into `main`. The owner merges `staging` into `main`.
 2. **Multi-Model AI Code Review Gates (BLOCKING)**:
-   Every opened or updated PR is audited by six configured AI reviewers:
+   Every opened or updated PR is audited by up to six configured AI reviewers:
    - **CodeRabbit AI**: Real-time architectural and diff analysis via `.coderabbit.yaml`.
    - **Sourcery AI**: Automated PR review via the `Sourcery review` GitHub App. Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
    - **Cubic AI**: Automated PR review via the `cubic` GitHub App.
