@@ -73,6 +73,9 @@ class _RequestContext:
 _THREAD_CONTEXTS: Dict[int, _RequestContext] = {}
 
 
+_DNS_SEMAPHORE = threading.BoundedSemaphore(4)
+
+
 def _bounded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
     """Bound DNS resolution by the request deadline so it cannot hold an HTTP permit."""
     ctx = _THREAD_CONTEXTS.get(threading.get_ident())
@@ -81,6 +84,14 @@ def _bounded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any
 
     remaining = max(ctx.dns_deadline - time.monotonic(), 0.0)
     if remaining <= 0.0:
+        raise TimeoutError("DNS resolution exceeded request deadline")
+
+    if not _DNS_SEMAPHORE.acquire(timeout=remaining):
+        raise TimeoutError("DNS resolution thread pool exhausted")
+
+    remaining = max(ctx.dns_deadline - time.monotonic(), 0.0)
+    if remaining <= 0.0:
+        _DNS_SEMAPHORE.release()
         raise TimeoutError("DNS resolution exceeded request deadline")
 
     box: Dict[str, Any] = {}
@@ -92,9 +103,14 @@ def _bounded_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any
         except Exception as exc:
             box["error"] = exc
         finally:
+            _DNS_SEMAPHORE.release()
             done.set()
 
-    threading.Thread(target=resolve, daemon=True).start()
+    try:
+        threading.Thread(target=resolve, daemon=True).start()
+    except Exception:
+        _DNS_SEMAPHORE.release()
+        raise
     if not done.wait(timeout=remaining):
         raise TimeoutError("DNS resolution exceeded request deadline")
     if "error" in box:
