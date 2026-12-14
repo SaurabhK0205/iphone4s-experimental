@@ -160,10 +160,13 @@ const providers = [
 ];
 
 const resultsByIndex = new Array(chunks.length);
-const CONCURRENCY = Math.min(4, chunks.length);
+const CONCURRENCY = Math.min(2, chunks.length);
 let nextIndex = 0;
 
-async function processChunkWorker() {
+async function processChunkWorker(workerId) {
+  if (workerId > 0) {
+    await new Promise((resolve) => setTimeout(resolve, workerId * 300));
+  }
   while (true) {
     const index = nextIndex++;
     if (index >= chunks.length) return;
@@ -178,23 +181,34 @@ async function processChunkWorker() {
       continue;
     }
 
-    const posted = await postCommentWithRetry({
-      repo: REPO,
-      prNumber: PR_NUMBER,
-      githubToken: GITHUB_TOKEN,
-      body: result.reviewBody,
-    });
-    if (!posted) {
-      console.error(`Failed to post review comment for part ${part} to PR #${PR_NUMBER}.`);
-      process.exit(1);
-    }
-    resultsByIndex[index] = { ok: true, part, verdict: result.verdict, provider: result.provider };
+    resultsByIndex[index] = {
+      ok: true,
+      part,
+      verdict: result.verdict,
+      provider: result.provider,
+      reviewBody: chunks.length > 1 ? `<!-- chunk:${part} -->\n${result.reviewBody}` : result.reviewBody,
+    };
   }
 }
 
-await Promise.all(Array.from({ length: CONCURRENCY }, () => processChunkWorker()));
+await Promise.all(Array.from({ length: CONCURRENCY }, (_, workerId) => processChunkWorker(workerId)));
 
-const chunkReviews = resultsByIndex.filter((item) => item?.ok);
+const chunkReviews = [];
+let postFailure = false;
+for (const item of resultsByIndex) {
+  if (!item?.ok) continue;
+  chunkReviews.push({ part: item.part, verdict: item.verdict, provider: item.provider });
+  const posted = await postCommentWithRetry({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    githubToken: GITHUB_TOKEN,
+    body: item.reviewBody,
+  });
+  if (!posted) {
+    console.error(`Failed to post review comment for part ${item.part} to PR #${PR_NUMBER}.`);
+    postFailure = true;
+  }
+}
 const failures = resultsByIndex.filter((item) => item && !item.ok).map((item) => `part ${item.part}: ${item.error}`);
 
 const rejected = chunkReviews.filter((review) => review.verdict !== 'APPROVE');
@@ -204,8 +218,8 @@ const summaryBody = `**Verdict**: ${verdict}\n\n#### Deep Reasoning Audit Summar
 
 await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: summaryBody });
 
-if (verdict !== 'APPROVE') {
-  console.error(`Deep Reasoning Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s).`);
+if (verdict !== 'APPROVE' || postFailure) {
+  console.error(`Deep Reasoning Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s), postFailure=${postFailure}.`);
   process.exit(1);
 }
 
