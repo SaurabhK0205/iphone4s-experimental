@@ -54,6 +54,12 @@ test("splitDiffIntoChunks respects the size limit and keeps every file section",
   assert.match(chunks.join("\n"), /beta[\s\S]*\+xxxxxxxxxxxx/);
   assert.match(chunks.join("\n"), /gamma[\s\S]*\+xxxxxxxxxxxx/);
   assert.deepEqual(splitDiffIntoChunks("", 60), []);
+
+  const longHunkDiff = `diff --git a/big.js b/big.js\n@@ -10,4 +10,4 @@\n+short1\n+${"z".repeat(95)}\n+short2\n`;
+  const longChunks = splitDiffIntoChunks(longHunkDiff, 80);
+  assert.ok(longChunks.length >= 3);
+  assert.ok(longChunks.every((chunk) => chunk.length <= 80));
+  assert.ok(longChunks.every((chunk) => chunk.includes("@@ -10,4 +10,4 @@")));
 });
 
 test("callOpenAICompatibleStream parses SSE chunks, strips <think>, and falls back to reasoning_content", async () => {

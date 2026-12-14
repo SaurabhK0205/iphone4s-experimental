@@ -202,16 +202,36 @@ export function splitDiffIntoChunks(diff, maxChars = 300000) {
       const header = firstHunk >= 0 ? lines.slice(0, firstHunk).join('\n') : lines[0];
       const rest = firstHunk >= 0 ? lines.slice(firstHunk) : lines.slice(1);
       const headerPrefix = header ? `${header}\n` : '';
+      let currentHunkHeader = '';
+      const buildContinuationPrefix = (nextLine) => (
+        currentHunkHeader && !nextLine.startsWith('@@ ')
+          ? `${headerPrefix}${currentHunkHeader}\n`
+          : headerPrefix
+      );
       let part = headerPrefix;
 
       for (const hunkLine of rest) {
+        if (hunkLine.startsWith('@@ ')) {
+          currentHunkHeader = hunkLine;
+        }
         const candidate = `${part}${hunkLine}\n`;
         if (candidate.length > maxChars && part.trim() !== header.trim()) {
           chunks.push(part);
-          part = headerPrefix;
+          part = buildContinuationPrefix(hunkLine);
         }
-        if (`${headerPrefix}${hunkLine}\n`.length > maxChars) {
-          throw new Error(`Diff hunk exceeds ${maxChars} characters and cannot be chunked safely`);
+        if (`${part}${hunkLine}\n`.length > maxChars) {
+          const contPrefix = buildContinuationPrefix(hunkLine);
+          if (part.trim() !== header.trim() && part !== contPrefix) {
+            chunks.push(part);
+            part = contPrefix;
+          }
+          const sliceBudget = Math.max(1, maxChars - part.length - 1);
+          for (let offset = 0; offset < hunkLine.length; offset += sliceBudget) {
+            const segment = hunkLine.slice(offset, offset + sliceBudget);
+            chunks.push(`${part}${segment}\n`);
+            part = contPrefix;
+          }
+          continue;
         }
         part += `${hunkLine}\n`;
       }
