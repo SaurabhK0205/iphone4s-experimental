@@ -134,22 +134,23 @@ class DeskCompanion:
         ]
         if self.known_hosts:
             scp_cmd.extend(["-o", f"UserKnownHostsFile={self.known_hosts}"])
-        scp_cmd.extend([f"root@{ssh_host}:{remote_path}", local_path])
+        tmp_path = f"{local_path}.{os.getpid()}.part"
+        scp_cmd.extend([f"root@{ssh_host}:{remote_path}", tmp_path])
 
         last_err = ""
-        pre_existing = os.path.exists(local_path)
 
         def _drop_partial() -> None:
-            if not pre_existing and os.path.exists(local_path):
+            if os.path.exists(tmp_path):
                 try:
-                    os.unlink(local_path)
+                    os.unlink(tmp_path)
                 except OSError:
                     pass
 
         for attempt in range(1, retries + 1):
             try:
                 ret = subprocess.run(scp_cmd, capture_output=True, timeout=timeout)
-                if ret.returncode == 0 and os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                if ret.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                    os.replace(tmp_path, local_path)
                     # Clean up remote capture file after successful retrieval
                     try:
                         del_cmd = [

@@ -1492,7 +1492,7 @@ static volatile int32_t s_activeProximityGen = 0;
     // Glanceable Mood & Voice Accent Badge
     _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 116, 10, 104, 16)];
     _hudMetaLabel.backgroundColor = [UIColor clearColor];
-    _hudMetaLabel.textColor = [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:0.78];
+    _hudMetaLabel.textColor = [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:1.0];
     _hudMetaLabel.font = [UIFont fontWithName:@"Courier-Bold" size:9.5];
     _hudMetaLabel.textAlignment = NSTextAlignmentRight;
     _hudMetaLabel.adjustsFontSizeToFitWidth = YES;

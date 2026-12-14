@@ -915,9 +915,10 @@ class TestTarsCloudBrain(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             target = os.path.join(tmpdir, "capture.wav")
 
-            def fake_run(*_args, **_kwargs):
-                if not os.path.exists(target):
-                    with open(target, "wb") as handle:
+            def fake_run(*args, **_kwargs):
+                dest = args[0][-1]
+                if not os.path.exists(dest):
+                    with open(dest, "wb") as handle:
                         handle.write(b"partial")
                 return MagicMock(returncode=1, stderr=b"scp failed")
 

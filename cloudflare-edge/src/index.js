@@ -504,12 +504,19 @@ async function synthesizeSpeechB64(env, text, speaker = "draco") {
     if (orpheus) return orpheus;
   }
 
+  if (speaker === "angus" || speaker === "orion") {
+    const aura1 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", speaker);
+    if (aura1) return aura1;
+    const aura2 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", "draco");
+    if (aura2) return aura2;
+    return synthesizeWithGoogleTranslateTTS(clean);
+  }
+
   const aura2Speaker = (speaker === "hyperion" || speaker === "draco") ? speaker : "draco";
   const aura2 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", aura2Speaker);
   if (aura2) return aura2;
 
-  const aura1Speaker = speaker === "angus" ? "angus" : "orion";
-  const aura1 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", aura1Speaker);
+  const aura1 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", "orion");
   if (aura1) return aura1;
 
   return synthesizeWithGoogleTranslateTTS(clean);
@@ -1555,7 +1562,7 @@ export class TarsSession extends DurableObject {
               { role: "assistant", content: result.action.speech },
             ];
           } else if (isVisionFollowup) {
-            nextHistory = [...history, { role: "assistant", content: result.action.speech }].slice(-(MAX_HISTORY_TURNS * 2));
+            nextHistory = history;
           } else {
             nextHistory = [
               ...history,
@@ -1571,16 +1578,20 @@ export class TarsSession extends DurableObject {
         }
 
         const postMs = Date.now();
-        const freshMood = decayMood(await this.ctx.storage.get("mood"), personality, postMs);
-        const freshStats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
-        if (!isVisionFollowup) {
-          freshStats.total_turns = (freshStats.total_turns || 0) + 1;
-          freshStats.last_interaction_at = postMs;
-          freshStats.ignore_streak = 0;
-          freshMood.boredom = 0;
-          freshMood.warmth = clampTraitFloat(freshMood.warmth + 4, freshMood.warmth);
-          freshMood.updated_at = postMs;
-        }
+        const { freshMood, freshStats } = await this.ctx.blockConcurrencyWhile(async () => {
+          const m = decayMood(await this.ctx.storage.get("mood"), personality, postMs);
+          const st = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(postMs);
+          if (!isVisionFollowup) {
+            st.total_turns = (st.total_turns || 0) + 1;
+            st.last_interaction_at = postMs;
+            st.ignore_streak = 0;
+            m.boredom = 0;
+            m.warmth = clampTraitFloat(m.warmth + 4, m.warmth);
+            m.updated_at = postMs;
+            await this.ctx.storage.put({ mood: m, interaction_stats: st });
+          }
+          return { freshMood: m, freshStats: st };
+        });
 
         let nextPersonality = personality;
         let nextPreferences = preferences;
@@ -1638,12 +1649,6 @@ export class TarsSession extends DurableObject {
             if (Array.isArray(savedMemPref?.memories)) {
               nextMemoriesCount = savedMemPref.memories.length;
             }
-          }
-
-          try {
-            await this.ctx.storage.put({ mood: freshMood, interaction_stats: freshStats });
-          } catch {
-            // Non-fatal DO storage commit error; action still delivers response
           }
         }
 

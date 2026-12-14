@@ -92,7 +92,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     NSUInteger _connectionGen;
     NSUInteger _activeStreamGen;
     NSUInteger _pendingWriteBytes;
-    NSUInteger _reservedWriteBytes;
+    NSUInteger _pendingSendCount;
     BOOL _networkThreadRunning;
     NSDictionary *_activeConfig;
     NSString *_endpointURL;
@@ -320,7 +320,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         _handshakeComplete = NO;
         _isConnected = NO;
         _pendingWriteBytes = 0;
-        _reservedWriteBytes = 0;
+        _pendingSendCount = 0;
     }
     [_readBuffer setLength:0];
     [_writeBuffer setLength:0];
@@ -445,12 +445,14 @@ static NSData *PABase64DecodeString(NSString *b64String) {
 }
 
 - (BOOL)sendJSON:(NSDictionary *)jsonObject {
-    if (!jsonObject) return NO;
+    if (!jsonObject || ![NSJSONSerialization isValidJSONObject:jsonObject]) return NO;
 
     NSUInteger targetGen = 0;
     NSThread *netThread = nil;
     @synchronized(self) {
         if (!_isConnected || !_networkThread || ![_networkThread isExecuting]) return NO;
+        if (_pendingSendCount >= 64 || _pendingWriteBytes >= kPAMaxWriteBufferBytes) return NO;
+        _pendingSendCount++;
         targetGen = _connectionGen;
         netThread = [[_networkThread retain] autorelease];
     }
@@ -464,6 +466,9 @@ static NSData *PABase64DecodeString(NSString *b64String) {
 }
 
 - (void)enqueueJSONItemOnNetworkThread:(NSDictionary *)item {
+    @synchronized(self) {
+        if (_pendingSendCount > 0) _pendingSendCount--;
+    }
     NSData *jsonData = nil;
     NSDictionary *jsonObject = [item objectForKey:@"json"];
     NSUInteger targetGen = [[item objectForKey:@"gen"] unsignedIntegerValue];
@@ -492,11 +497,10 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         if (targetGen != _connectionGen || targetGen != _activeStreamGen || !_isConnected) {
             return;
         }
-        if ([_writeBuffer length] + _reservedWriteBytes + [frame length] > kPAMaxWriteBufferBytes) {
+        if ([_writeBuffer length] + [frame length] > kPAMaxWriteBufferBytes) {
             [self handleDisconnectWithMessage:@"write_buffer_overflow" forGeneration:targetGen];
             return;
         }
-        _reservedWriteBytes += [frame length];
         [_writeBuffer appendData:frame];
         _pendingWriteBytes = [_writeBuffer length];
     }

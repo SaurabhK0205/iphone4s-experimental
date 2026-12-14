@@ -50,9 +50,9 @@ test("splitDiffIntoChunks respects the size limit and keeps every file section",
   const chunks = splitDiffIntoChunks(diff, 60);
   assert.ok(chunks.length >= 2);
   assert.ok(chunks.every((chunk) => chunk.length <= 60));
-  assert.match(chunks.join("\n"), /alpha/);
-  assert.match(chunks.join("\n"), /beta/);
-  assert.match(chunks.join("\n"), /gamma/);
+  assert.match(chunks.join("\n"), /alpha[\s\S]*\+xxxxxxxxxxxx/);
+  assert.match(chunks.join("\n"), /beta[\s\S]*\+xxxxxxxxxxxx/);
+  assert.match(chunks.join("\n"), /gamma[\s\S]*\+xxxxxxxxxxxx/);
   assert.deepEqual(splitDiffIntoChunks("", 60), []);
 });
 
@@ -219,6 +219,10 @@ test("postCommentWithRetry appends exactly one computed dedup marker", async () 
     posts.length = 0;
     await postCommentWithRetry({ ...args, body: markedBody });
     assert.equal((posts[0].match(/tars-audit:/g) || []).length, 1);
+
+    posts.length = 0;
+    await postCommentWithRetry({ ...args, body: "**Verdict**: REQUEST_CHANGES" });
+    assert.notEqual(posts[0].match(/tars-audit:[0-9a-f]{24}/)?.[0], markedBody.match(/tars-audit:[0-9a-f]{24}/)?.[0]);
   } finally {
     globalThis.fetch = originalFetch;
   }
