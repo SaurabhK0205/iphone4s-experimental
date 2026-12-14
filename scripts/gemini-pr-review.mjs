@@ -161,10 +161,9 @@ const fallbackProviders = [
       url: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: OPENROUTER_API_KEY,
       models: [
-        'particle-ai/particle-1:free',
         'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'particle-ai/particle-1:free',
         'baidu/ernie-5.5-flash-preview:free',
-        'recursive/flint-latest:free',
       ],
       extraHeaders: {
         'HTTP-Referer': `https://github.com/${REPO}`,

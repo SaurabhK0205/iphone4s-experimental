@@ -32,7 +32,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 300000;
+const MAX_DIFF_CHARS = 22000;
 let chunks = [];
 try {
   chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
@@ -102,10 +102,9 @@ const providers = [
       url: 'https://openrouter.ai/api/v1/chat/completions',
       apiKey: OPENROUTER_API_KEY,
       models: [
-        'particle-ai/particle-1:free',
         'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'particle-ai/particle-1:free',
         'baidu/ernie-5.5-flash-preview:free',
-        'recursive/flint-latest:free',
       ],
       extraHeaders: {
         'HTTP-Referer': `https://github.com/${REPO}`,
