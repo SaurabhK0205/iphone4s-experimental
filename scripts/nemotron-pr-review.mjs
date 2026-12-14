@@ -88,12 +88,17 @@ const providers = [
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
     },
     {
       name: 'NVIDIA NIM',
       url: 'https://integrate.api.nvidia.com/v1/chat/completions',
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      maxTokens: 16384,
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
@@ -106,6 +111,8 @@ const providers = [
         'particle-ai/particle-1:free',
         'baidu/ernie-5.5-flash-preview:free',
       ],
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
       extraHeaders: {
         'HTTP-Referer': `https://github.com/${REPO}`,
         'X-Title': 'PhysicalAgent-PR-Reviewer',
@@ -118,6 +125,8 @@ const providers = [
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: 'openai/gpt-oss-120b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
       extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
     },
     {
@@ -125,6 +134,8 @@ const providers = [
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: 'qwen/qwen3.8-27b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
       extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
     },
   ] : []),
@@ -134,42 +145,71 @@ const providers = [
       url: 'https://api.sambanova.ai/v1/chat/completions',
       apiKey: SAMBANOVA_API_KEY,
       model: 'gpt-oss-120b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
     },
     {
       name: 'SambaNova',
       url: 'https://api.sambanova.ai/v1/chat/completions',
       apiKey: SAMBANOVA_API_KEY,
       model: 'GLM-5.3',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
     },
   ] : []),
 ];
 
-const chunkReviews = [];
-const failures = [];
+const resultsByIndex = new Array(chunks.length);
+const CONCURRENCY = Math.min(2, chunks.length);
+let nextIndex = 0;
 
-for (const [index, chunk] of chunks.entries()) {
-  const part = `${index + 1}/${chunks.length}`;
-  const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
-  const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
-
-  if (!result.reviewBody || !result.verdict) {
-    failures.push(`part ${part}: ${result.lastError || 'no usable review'}`);
-    console.error(`Deep Reasoning Auditor produced no usable review for ${part}.`);
-    continue;
+async function processChunkWorker(workerId) {
+  if (workerId > 0) {
+    await new Promise((resolve) => setTimeout(resolve, workerId * 300));
   }
+  while (true) {
+    const index = nextIndex++;
+    if (index >= chunks.length) return;
+    const chunk = chunks[index];
+    const part = `${index + 1}/${chunks.length}`;
+    const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
+    const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
 
-  chunkReviews.push({ part, verdict: result.verdict, provider: result.provider });
+    if (!result.reviewBody || !result.verdict) {
+      resultsByIndex[index] = { ok: false, part, error: result.lastError || 'no usable review' };
+      console.error(`Deep Reasoning Auditor produced no usable review for ${part}.`);
+      continue;
+    }
+
+    resultsByIndex[index] = {
+      ok: true,
+      part,
+      verdict: result.verdict,
+      provider: result.provider,
+      reviewBody: chunks.length > 1 ? `<!-- chunk:${part} -->\n${result.reviewBody}` : result.reviewBody,
+    };
+  }
+}
+
+await Promise.all(Array.from({ length: CONCURRENCY }, (_, workerId) => processChunkWorker(workerId)));
+
+const chunkReviews = [];
+let postFailure = false;
+for (const item of resultsByIndex) {
+  if (!item?.ok) continue;
+  chunkReviews.push({ part: item.part, verdict: item.verdict, provider: item.provider });
   const posted = await postCommentWithRetry({
     repo: REPO,
     prNumber: PR_NUMBER,
     githubToken: GITHUB_TOKEN,
-    body: result.reviewBody,
+    body: item.reviewBody,
   });
   if (!posted) {
-    console.error(`Failed to post review comment for part ${part} to PR #${PR_NUMBER}.`);
-    process.exit(1);
+    console.error(`Failed to post review comment for part ${item.part} to PR #${PR_NUMBER}.`);
+    postFailure = true;
   }
 }
+const failures = resultsByIndex.filter((item) => item && !item.ok).map((item) => `part ${item.part}: ${item.error}`);
 
 const rejected = chunkReviews.filter((review) => review.verdict !== 'APPROVE');
 const complete = failures.length === 0 && chunkReviews.length === chunks.length;
@@ -178,8 +218,8 @@ const summaryBody = `**Verdict**: ${verdict}\n\n#### Deep Reasoning Audit Summar
 
 await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: summaryBody });
 
-if (verdict !== 'APPROVE') {
-  console.error(`Deep Reasoning Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s).`);
+if (verdict !== 'APPROVE' || postFailure) {
+  console.error(`Deep Reasoning Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s), postFailure=${postFailure}.`);
   process.exit(1);
 }
 
