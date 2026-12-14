@@ -8,7 +8,8 @@ import {
   buildStackSpecificGuidance,
   extractVerdict,
   fetchChangedFiles,
-  fetchPrDiff,
+  fetchPrDiffChunks,
+  formatChunkPrompt,
   postCommentWithRetry,
   runOpenAICompatibleCascade,
   stripThinkBlocks,
@@ -34,25 +35,20 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
 }
 
 const MAX_DIFF_CHARS = 300000;
-let diff = '';
+let chunks = [];
 try {
-  diff = await fetchPrDiff({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
+  chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
 } catch (err) {
   console.error('Failed to fetch PR diff:', err.message || err);
   process.exit(1);
 }
 
-if (!diff.trim()) {
+if (chunks.length === 0) {
   console.log('No diff detected against base branch.');
   process.exit(0);
 }
 
-if (diff.length > MAX_DIFF_CHARS) {
-  const errMsg = `**Verdict**: REQUEST_CHANGES\n\n#### Audit Rejected: Diff Size Exceeded\nThe PR diff (${diff.length} characters) exceeds the maximum allowed audit size (${MAX_DIFF_CHARS} characters).`;
-  await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: errMsg });
-  console.error(`Diff size (${diff.length} chars) exceeds MAX_DIFF_CHARS (${MAX_DIFF_CHARS}). Failing closed.`);
-  process.exit(1);
-}
+console.log(`Auditing ${chunks.length} diff chunk(s), each within ${MAX_DIFF_CHARS} characters.`);
 
 const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN });
 const stackGuidance = buildStackSpecificGuidance(changedFiles);
@@ -61,8 +57,8 @@ const systemPrompt = `You are a Senior Staff Software Engineer and Embedded Syst
 
 REPOSITORY ARCHITECTURE CONTEXT:
 - Fork PR Protection: Untrusted fork PRs use 'pull_request_target' gated by 'safe-to-test' label and check out 'base.ref'.
-- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel.
-- Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
+- Multi-Model Audit Sequencing: 'nemotron_review' is the active CI gate; this Gemini auditor is reserved for manual runs to preserve quota for the live TARS companion.
+- Diff Limit: Large diffs are split into per-file chunks of at most ${MAX_DIFF_CHARS} characters. Every chunk must receive a usable review; any unreviewed chunk fails closed.
 ${stackGuidance}
 AUDIT CHECKLIST & SEVERITY RULES:
 1. CI/CD & GITHUB ACTIONS SECURITY: Least-privilege permissions, no unquoted \${{ github.event... }} shell injection.
@@ -92,9 +88,7 @@ Followed by:
 - [x or ] Anti-AI-slop & Zero Em-Dashes
 - [x or ] Hardware & Concurrency Safety`;
 
-const userPrompt = `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}`;
-
-async function tryGeminiModels() {
+async function tryGeminiModels(userPrompt) {
   if (!GEMINI_API_KEY) return { reviewBody: null, verdict: null, lastError: 'GEMINI_API_KEY missing' };
   const candidateModels = [
     'gemini-2.5-flash',
@@ -128,7 +122,13 @@ async function tryGeminiModels() {
       }
 
       const data = await response.json();
-      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const candidate = data?.candidates?.[0];
+      if (candidate?.finishReason === 'MAX_TOKENS') {
+        lastError = `Output truncated at maxOutputTokens from ${modelName}`;
+        console.warn(`Gemini model ${modelName} hit maxOutputTokens; trying next model.`);
+        continue;
+      }
+      const parts = candidate?.content?.parts || [];
       const candidateText = stripThinkBlocks(
         parts
           .filter((p) => !p?.thought && typeof p?.text === 'string')
@@ -154,73 +154,85 @@ async function tryGeminiModels() {
   return { reviewBody: null, provider: null, verdict: null, lastError };
 }
 
-let result = await tryGeminiModels();
+const fallbackProviders = [
+  ...(OPENROUTER_API_KEY ? [
+    {
+      name: 'OpenRouter Free Pool',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      models: [
+        'particle-ai/particle-1:free',
+        'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'baidu/ernie-5.5-flash-preview:free',
+        'recursive/flint-latest:free',
+      ],
+      extraHeaders: {
+        'HTTP-Referer': `https://github.com/${REPO}`,
+        'X-Title': 'PhysicalAgent-PR-Reviewer',
+      },
+    },
+  ] : []),
+  ...(GROQ_API_KEY ? [
+    {
+      name: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: 'openai/gpt-oss-120b',
+      extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
+    },
+  ] : []),
+  ...(SAMBANOVA_API_KEY ? [
+    {
+      name: 'SambaNova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      apiKey: SAMBANOVA_API_KEY,
+      model: 'gpt-oss-120b',
+    },
+  ] : []),
+];
 
-if (!result.reviewBody) {
-  const fallbackProviders = [
-    ...(OPENROUTER_API_KEY ? [
-      {
-        name: 'OpenRouter Free Pool',
-        url: 'https://openrouter.ai/api/v1/chat/completions',
-        apiKey: OPENROUTER_API_KEY,
-        models: [
-          'particle-ai/particle-1:free',
-          'nvidia/nemotron-3-ultra-550b-a55b:free',
-          'baidu/ernie-5.5-flash-preview:free',
-          'recursive/flint-latest:free',
-        ],
-        extraHeaders: {
-          'HTTP-Referer': `https://github.com/${REPO}`,
-          'X-Title': 'PhysicalAgent-PR-Reviewer',
-        },
-      },
-    ] : []),
-    ...(GROQ_API_KEY ? [
-      {
-        name: 'Groq',
-        url: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey: GROQ_API_KEY,
-        model: 'openai/gpt-oss-120b',
-        extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
-      },
-    ] : []),
-    ...(SAMBANOVA_API_KEY ? [
-      {
-        name: 'SambaNova',
-        url: 'https://api.sambanova.ai/v1/chat/completions',
-        apiKey: SAMBANOVA_API_KEY,
-        model: 'gpt-oss-120b',
-      },
-    ] : []),
-  ];
-  if (fallbackProviders.length > 0) {
+const chunkReviews = [];
+const failures = [];
+
+for (const [index, chunk] of chunks.entries()) {
+  const part = `${index + 1}/${chunks.length}`;
+  const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
+  let result = await tryGeminiModels(userPrompt);
+
+  if ((!result.reviewBody || !result.verdict) && fallbackProviders.length > 0) {
     result = await runOpenAICompatibleCascade({ providers: fallbackProviders, systemPrompt, userPrompt });
+  }
+
+  if (!result.reviewBody || !result.verdict) {
+    failures.push(`part ${part}: ${result.lastError || 'no usable review'}`);
+    console.error(`Gemini Code Auditor produced no usable review for ${part}.`);
+    continue;
+  }
+
+  chunkReviews.push({ part, verdict: result.verdict, provider: result.provider });
+  const posted = await postCommentWithRetry({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    githubToken: GITHUB_TOKEN,
+    body: result.reviewBody,
+  });
+  if (!posted) {
+    console.error(`Failed to post review comment for part ${part} to PR #${PR_NUMBER}.`);
+    process.exit(1);
   }
 }
 
-if (!result.reviewBody) {
-  const warnBody = `**Verdict**: COMMENT\n\n#### Gemini Code Auditor Unavailable\nAll configured reviewer models hit transient errors or rate limits (${result.lastError || 'unknown'}). Degrading gracefully without blocking merge.`;
-  await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: warnBody });
-  console.warn('All Gemini + fallback providers failed transiently; degrading gracefully.');
-  process.exit(0);
-}
+const rejected = chunkReviews.filter((review) => review.verdict !== 'APPROVE');
+const complete = failures.length === 0 && chunkReviews.length === chunks.length;
+const verdict = complete && rejected.length === 0 ? 'APPROVE' : 'REQUEST_CHANGES';
+const summaryBody = `**Verdict**: ${verdict}\n\n#### Gemini Code Audit Summary\nReviewed ${chunkReviews.length}/${chunks.length} diff chunks. ${failures.length ? `Unreviewed chunks: ${failures.join('; ')}.` : 'All chunks reviewed.'}${rejected.length ? ` Rejecting chunks: ${rejected.map((r) => r.part).join(', ')}.` : ''}`;
 
-const posted = await postCommentWithRetry({
-  repo: REPO,
-  prNumber: PR_NUMBER,
-  githubToken: GITHUB_TOKEN,
-  body: result.reviewBody,
-});
+await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: summaryBody });
 
-if (!posted) {
-  console.error(`Failed to post review comment to PR #${PR_NUMBER}.`);
+if (verdict !== 'APPROVE') {
+  console.error(`Gemini Code Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s).`);
   process.exit(1);
 }
 
-if (result.verdict !== 'APPROVE') {
-  console.error(`Gemini Code Auditor (${result.provider}) returned ${result.verdict}. Gating PR #${PR_NUMBER}.`);
-  process.exit(1);
-}
-
-console.log(`Gemini Code Auditor (${result.provider}) passed with ${result.verdict} for PR #${PR_NUMBER}.`);
+console.log(`Gemini Code Auditor approved all ${chunks.length} diff chunk(s) for PR #${PR_NUMBER}.`);
 process.exit(0);

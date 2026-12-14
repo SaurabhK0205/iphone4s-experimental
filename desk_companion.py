@@ -134,13 +134,23 @@ class DeskCompanion:
         ]
         if self.known_hosts:
             scp_cmd.extend(["-o", f"UserKnownHostsFile={self.known_hosts}"])
-        scp_cmd.extend([f"root@{ssh_host}:{remote_path}", local_path])
+        tmp_path = f"{local_path}.{os.getpid()}.part"
+        scp_cmd.extend([f"root@{ssh_host}:{remote_path}", tmp_path])
 
         last_err = ""
+
+        def _drop_partial() -> None:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
         for attempt in range(1, retries + 1):
             try:
                 ret = subprocess.run(scp_cmd, capture_output=True, timeout=timeout)
-                if ret.returncode == 0 and os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+                if ret.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                    os.replace(tmp_path, local_path)
                     # Clean up remote capture file after successful retrieval
                     try:
                         del_cmd = [
@@ -162,9 +172,11 @@ class DeskCompanion:
                 last_err = f"SCP transfer timed out after {timeout} seconds"
             except Exception as e:
                 last_err = str(e)
+            _drop_partial()
             if attempt < retries:
                 time.sleep(0.4 * attempt)
 
+        _drop_partial()
         return {"error": "scp_failed", "details": last_err}
 
     def _send_cmd(self, cmd_dict, timeout=8.0):
@@ -259,7 +271,7 @@ class DeskCompanion:
             dur = float(duration)
             if math.isnan(dur) or math.isinf(dur) or dur <= 0.0:
                 dur = 0.28
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             dur = 0.28
         return self._send_cmd({"command": "expression", "name": exp, "duration": dur})
 
@@ -332,7 +344,7 @@ class DeskCompanion:
         try:
             idle_val = float(idle_timeout)
             standby_val = float(standby_timeout)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return {"error": "invalid_parameter", "details": "Timeouts must be numeric"}
         if not (math.isfinite(idle_val) and math.isfinite(standby_val)):
             return {"error": "invalid_parameter", "details": "Timeouts must be finite numbers"}
@@ -385,7 +397,7 @@ class DeskCompanion:
             if math.isnan(dur) or math.isinf(dur) or dur <= 0.0:
                 dur = 3.0
             dur = max(0.1, min(dur, 30.0))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             dur = 3.0
 
         res = self._send_cmd({"command": "record_audio", "duration": dur}, timeout=dur + 8.0)
@@ -454,11 +466,11 @@ class DeskCompanion:
         and triggers synchronized physical action and speech output."""
         try:
             dur_val = float(duration)
-            if not math.isfinite(dur_val):
+            if not math.isfinite(dur_val) or dur_val <= 0.0:
                 dur_val = 3.0
             else:
                 dur_val = max(0.5, min(30.0, dur_val))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             dur_val = 3.0
         print(f"\n[TARS] Recording {dur_val:.1f}s audio from physical iPhone 4S mic...")
         self.set_status("TARS // LISTENING", "Recording microphone audio")
@@ -558,9 +570,15 @@ class DeskCompanion:
 
         # 2. Expression Framing (set expression preset before applying fine gaze offset)
         expression = action.get("expression", "neutral")
-        expr_res = self.set_expression(expression)
-        if isinstance(expr_res, dict) and ("error" in expr_res or expr_res.get("status") not in ("ok", None)):
-            device_errors.append(f"expression: {expr_res.get('error', 'unconfirmed')}")
+        try:
+            expr_res = self.set_expression(expression)
+        except Exception as exc:
+            expr_res = None
+            device_errors.append(f"expression: {type(exc).__name__}")
+        if not isinstance(expr_res, dict) or "error" in expr_res or expr_res.get("status") not in ("ok", None):
+            err = expr_res.get("error", "unconfirmed") if isinstance(expr_res, dict) else "invalid_response"
+            if not any(item.startswith("expression:") for item in device_errors):
+                device_errors.append(f"expression: {err}")
 
         # 3. Look at target (applies gaze target on top of the established expression)
         look_at = action.get("look_at")
@@ -577,6 +595,17 @@ class DeskCompanion:
             if not isinstance(res, dict) or res.get("status") != "ok":
                 err = res.get("error", "unconfirmed") if isinstance(res, dict) else "invalid_response"
                 device_errors.append(f"torch: {err}")
+
+        # 4b. Camera capture requested by the language model
+        camera = action.get("camera")
+        if camera in ("front", "back"):
+            snap = self.snapshot(camera)
+            if isinstance(snap, dict) and snap.get("status") == "ok" and snap.get("local_file"):
+                action["captured_image"] = snap["local_file"]
+                print(f"[TARS Camera] Saved {camera} snapshot: {snap['local_file']}")
+            else:
+                err = snap.get("error", "unconfirmed") if isinstance(snap, dict) else "invalid_response"
+                device_errors.append(f"camera: {err}")
 
         # 5. Speech & Spectrum Synchronization
         speech = action.get("speech", "")

@@ -7,7 +7,8 @@
 import {
   buildStackSpecificGuidance,
   fetchChangedFiles,
-  fetchPrDiff,
+  fetchPrDiffChunks,
+  formatChunkPrompt,
   postCommentWithRetry,
   runOpenAICompatibleCascade,
 } from './pr-review-router.mjs';
@@ -32,25 +33,20 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
 }
 
 const MAX_DIFF_CHARS = 300000;
-let diff = '';
+let chunks = [];
 try {
-  diff = await fetchPrDiff({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
+  chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
 } catch (err) {
   console.error('Failed to fetch PR diff:', err.message || err);
   process.exit(1);
 }
 
-if (!diff.trim()) {
+if (chunks.length === 0) {
   console.log('No diff detected against base branch.');
   process.exit(0);
 }
 
-if (diff.length > MAX_DIFF_CHARS) {
-  const errMsg = `**Verdict**: REQUEST_CHANGES\n\n#### Audit Rejected: Diff Size Exceeded\nThe PR diff (${diff.length} characters) exceeds the maximum allowed audit size (${MAX_DIFF_CHARS} characters).`;
-  await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: errMsg });
-  console.error(`Diff size (${diff.length} chars) exceeds MAX_DIFF_CHARS (${MAX_DIFF_CHARS}). Failing closed.`);
-  process.exit(1);
-}
+console.log(`Auditing ${chunks.length} diff chunk(s), each within ${MAX_DIFF_CHARS} characters.`);
 
 const changedFiles = await fetchChangedFiles({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN });
 const stackGuidance = buildStackSpecificGuidance(changedFiles);
@@ -59,8 +55,8 @@ const systemPrompt = `You are a Principal Systems Architect, Deep Concurrency Sp
 
 REPOSITORY ARCHITECTURE CONTEXT:
 - Fork PR Protection: Untrusted fork PRs use 'pull_request_target' strictly gated by maintainer authorization ('safe-to-test' label) and check out 'base.ref', treating fork diffs as data.
-- Multi-Model Audit Sequencing: 'gemini_review' and 'nemotron_review' run in parallel as independent gates.
-- Diff Limit: Diffs exceeding MAX_DIFF_CHARS fail closed immediately.
+- Multi-Model Audit Sequencing: 'nemotron_review' is the active CI audit gate; 'gemini_review' is disabled to preserve Gemini quota for the live TARS companion.
+- Diff Limit: Large diffs are split into per-file chunks of at most ${MAX_DIFF_CHARS} characters. Every chunk must receive a usable review; any unreviewed chunk fails closed.
 ${stackGuidance}
 AUDIT CRITERIA:
 1. CI/CD WORKFLOWS & SECURITY: Minimal permissions, no unquoted \${{ github.event... }} shell injection.
@@ -149,32 +145,44 @@ const providers = [
   ] : []),
 ];
 
-const userPrompt = `--- GIT DIFF FOR PULL REQUEST #${PR_NUMBER} ---\n\n${diff}`;
-const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
+const chunkReviews = [];
+const failures = [];
 
-if (!result.reviewBody) {
-  const warnBody = `**Verdict**: COMMENT\n\n#### Deep Reasoning Auditor Unavailable\nAll configured deep-reasoning providers hit transient errors or rate limits (${result.lastError || 'unknown'}). Degrading gracefully without blocking merge.`;
-  await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: warnBody });
-  console.warn('All deep-reasoning providers failed transiently; degrading gracefully.');
-  process.exit(0);
+for (const [index, chunk] of chunks.entries()) {
+  const part = `${index + 1}/${chunks.length}`;
+  const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
+  const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
+
+  if (!result.reviewBody || !result.verdict) {
+    failures.push(`part ${part}: ${result.lastError || 'no usable review'}`);
+    console.error(`Deep Reasoning Auditor produced no usable review for ${part}.`);
+    continue;
+  }
+
+  chunkReviews.push({ part, verdict: result.verdict, provider: result.provider });
+  const posted = await postCommentWithRetry({
+    repo: REPO,
+    prNumber: PR_NUMBER,
+    githubToken: GITHUB_TOKEN,
+    body: result.reviewBody,
+  });
+  if (!posted) {
+    console.error(`Failed to post review comment for part ${part} to PR #${PR_NUMBER}.`);
+    process.exit(1);
+  }
 }
 
-const posted = await postCommentWithRetry({
-  repo: REPO,
-  prNumber: PR_NUMBER,
-  githubToken: GITHUB_TOKEN,
-  body: result.reviewBody,
-});
+const rejected = chunkReviews.filter((review) => review.verdict !== 'APPROVE');
+const complete = failures.length === 0 && chunkReviews.length === chunks.length;
+const verdict = complete && rejected.length === 0 ? 'APPROVE' : 'REQUEST_CHANGES';
+const summaryBody = `**Verdict**: ${verdict}\n\n#### Deep Reasoning Audit Summary\nReviewed ${chunkReviews.length}/${chunks.length} diff chunks. ${failures.length ? `Unreviewed chunks: ${failures.join('; ')}.` : 'All chunks reviewed.'}${rejected.length ? ` Rejecting chunks: ${rejected.map((r) => r.part).join(', ')}.` : ''}`;
 
-if (!posted) {
-  console.error(`Failed to post review comment to PR #${PR_NUMBER}.`);
+await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: summaryBody });
+
+if (verdict !== 'APPROVE') {
+  console.error(`Deep Reasoning Auditor gated PR #${PR_NUMBER}: ${failures.length} unreviewed chunk(s), ${rejected.length} rejecting chunk(s).`);
   process.exit(1);
 }
 
-if (result.verdict !== 'APPROVE') {
-  console.error(`Deep Reasoning Auditor (${result.provider}) returned ${result.verdict}. Gating PR #${PR_NUMBER}.`);
-  process.exit(1);
-}
-
-console.log(`Deep Reasoning Auditor (${result.provider}) passed with ${result.verdict} for PR #${PR_NUMBER}.`);
+console.log(`Deep Reasoning Auditor approved all ${chunks.length} diff chunk(s) for PR #${PR_NUMBER}.`);
 process.exit(0);

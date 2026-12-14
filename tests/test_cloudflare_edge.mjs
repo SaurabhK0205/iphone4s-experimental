@@ -239,6 +239,7 @@ test("normalizeTarsAction validates capture_camera, inspect_after_capture, and s
       unknown_trait: 99,
     },
   }));
+  assert.equal(act.expression, "skeptic");
   assert.equal(act.capture_camera, "back");
   assert.equal(act.inspect_after_capture, true);
   assert.deepEqual(act.set_personality, { humor_percent: 50, sarcasm_percent: 100 });
@@ -307,4 +308,62 @@ test("concatWavBuffers patches streaming 0xFFFFFFFF RIFF and data sizes for sing
   const outView = new DataView(fixed.buffer);
   assert.equal(outView.getUint32(4, true), 56);
   assert.equal(outView.getUint32(40, true), 20);
+});
+
+test("normalizeTarsAction maps skeptical aliases to the device skeptic preset", () => {
+  const aliased = edge.normalizeTarsAction(JSON.stringify({ speech: "Doubtful.", expression: "skeptical" }));
+  assert.equal(aliased.expression, "skeptic");
+  const noun = edge.normalizeTarsAction(JSON.stringify({ speech: "Doubtful.", expression: "skepticism" }));
+  assert.equal(noun.expression, "skeptic");
+  const invalid = edge.normalizeTarsAction(JSON.stringify({ speech: "Doubtful.", expression: "unknown" }));
+  assert.equal(invalid.expression, "neutral");
+});
+
+test("normalizeTranscript trims and rejects oversized text", () => {
+  assert.equal(edge.normalizeTranscript("  Systems nominal.  "), "Systems nominal.");
+  assert.equal(edge.normalizeTranscript("x".repeat(2000)).length, 2000);
+  assert.equal(edge.normalizeTranscript("x".repeat(2001)), null);
+  assert.equal(edge.normalizeTranscript(null), "");
+});
+
+test("isSessionAuthorized restricts sessions to the configured allowlist", () => {
+  const env = { TARS_ALLOWED_SESSIONS: "iphone4s-primary, dev/2" };
+  assert.equal(edge.isSessionAuthorized(env, "iphone4s-primary"), true);
+  assert.equal(edge.isSessionAuthorized(env, "dev/2"), true);
+  assert.equal(edge.isSessionAuthorized(env, "other-session"), false);
+  assert.equal(edge.isSessionAuthorized({}, "other-session"), false);
+  assert.equal(edge.isSessionAuthorized({}, ""), true);
+});
+
+test("synthesizeSpeechB64 skips Groq Orpheus for accent speakers", async () => {
+  const originalFetch = globalThis.fetch;
+  const groqVoices = [];
+  const auraSpeakers = [];
+  try {
+    globalThis.fetch = async (url, options) => {
+      if (String(url).includes("api.groq.com")) {
+        groqVoices.push(JSON.parse(options.body).voice);
+        return new Response(new Uint8Array(0), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    };
+    const env = {
+      GROQ_API_KEY: "test-key",
+      AI: {
+        async run(model, input) {
+          auraSpeakers.push({ model, speaker: input.speaker });
+          return new Uint8Array([0xff, 0xf3, 0x64, 0xc4]);
+        },
+      },
+    };
+    const accent = await edge.synthesizeSpeechB64(env, "Systems online.", "draco");
+    assert.equal(groqVoices.length, 0);
+    assert.equal(accent.provider, "@cf/deepgram/aura-2-en");
+    assert.equal(auraSpeakers[0].speaker, "draco");
+
+    await edge.synthesizeSpeechB64(env, "Systems online.", "troy");
+    assert.deepEqual(groqVoices, ["troy"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

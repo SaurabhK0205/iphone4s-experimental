@@ -78,7 +78,7 @@ Adapted from the production standards of `reeler` (`instagram-saved-reels`):
    - **Sourcery AI**: Automated PR review via the `Sourcery review` GitHub App. Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
    - **Cubic AI**: Automated PR review via the `cubic` GitHub App.
    - **Qodo PR-Agent**: Automated code review powered by Gemini via `.github/workflows/pr-agent.yml` and `.pr_agent.toml`.
-   - **Gemini Code Auditor**: Production quality, anti-AI-slop, and hardware constraint review via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
+   - **Gemini Code Auditor**: Disabled in `.github/workflows/ai-code-review.yml` since `53ff952` to preserve Gemini quota for the live TARS companion. `scripts/gemini-pr-review.mjs` remains available for manual audits with provider fallback; it is not an active CI gate.
    - **NVIDIA Nemotron 3 Ultra 550B Auditor**: Deep architectural, concurrency, and security reasoning via `.github/workflows/ai-code-review.yml` (with OpenRouter/Groq/SambaNova fallback).
 3. **Addressing Review Findings (ZERO UNRESOLVED COMMENTS)**:
    - **NEVER merge while any check, automated review, or re-review is still running**.

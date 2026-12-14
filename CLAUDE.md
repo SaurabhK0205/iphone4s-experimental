@@ -18,7 +18,7 @@
 | **Toolchain** | Cross-Compiler Pipeline | Apple Clang (`-target armv7-apple-ios6.0`) with cleaned `iPhoneOS9.3.sdk`, Mach-O header patcher (`tools/fix_macho_ios6.py`) converting `LC_MAIN` (`0x80000028`) to `LC_UNIXTHREAD` (`0x5`), and `ldid -S` code signing. |
 | **Transport Layer** | Dual-Mode Network | **USB**: 480 Mbps 30-pin cable forwarded via `usbmuxd` (`iproxy 5555 5000` and `iproxy 2222 22`).<br>**Wi-Fi**: 2.4 GHz 802.11b/g/n connection directly over subnet (`192.168.0.158:5000` socket + port 22 SSH) with automatic transparent failover in host SDK. |
 | **Host Controller** | Python Companion SDK | Python 3.15 inside isolated project virtual environment ([`.venv/`](file:///Users/thismac/projects/found_iphone4s/.venv)). Provides `DeskCompanion` object-oriented API and interactive command shell (`desk_companion.py`). Automated launcher in `start_companion.sh`. |
-| **CI / PR Reviewers** | Multi-Model Gatekeepers | **CodeRabbit AI**, **Qodo PR-Agent** (Gemini-powered), **Gemini Code Auditor** (`gemini-2.5-flash`), and **NVIDIA Nemotron 3 Ultra 550B Auditor** gating all pull requests. |
+| **CI / PR Reviewers** | Multi-Model Gatekeepers | **CodeRabbit AI**, **Sourcery AI**, **Cubic AI**, **Qodo PR-Agent**, and **NVIDIA Nemotron 3 Ultra 550B Auditor** gate pull requests. Gemini Code Auditor is disabled since `53ff952` to preserve Gemini quota for the live companion; its script remains available for manual audits. Large diffs are split into per-file chunks of at most 300,000 characters and every chunk must be reviewed. |
 
 ---
 
@@ -31,11 +31,13 @@
 2. **Staging-First Promotion Workflow**:
    - **Step 1 (Topic Branch)**: Branch off `staging` and implement changes.
    - **Step 2 (PR to Staging)**: Open a Pull Request targeting `staging` (never targeting `main` directly).
-   - **Step 3 (AI Review Gates)**: Pass all 4 automated AI code reviews on the PR:
+   - **Step 3 (AI Review Gates)**: Pass every active automated AI review on the PR:
      1. **CodeRabbit AI** (`.coderabbit.yaml`)
-     2. **Qodo PR-Agent** (`.github/workflows/pr-agent.yml`)
-     3. **Gemini Code Auditor** (`scripts/gemini-pr-review.mjs`)
+     2. **Sourcery AI** and **Cubic AI** (hosted GitHub Apps)
+     3. **Qodo PR-Agent** (`.github/workflows/pr-agent.yml`)
      4. **NVIDIA Nemotron 3 Ultra 550B Auditor** (`scripts/nemotron-pr-review.mjs`)
+   - Gemini Code Auditor is disabled in CI to preserve quota for the live companion. `scripts/gemini-pr-review.mjs` can still be run manually.
+   - Both local auditor scripts split diffs above 300,000 characters into per-file chunks. Every chunk must receive a usable review; an unreviewed chunk fails closed.
    - **Step 4 (Hardware Verification)**: Verify on physical iPhone 4S hardware over USB and Wi-Fi before merging to `staging`.
    - **Step 5 (Promotion to Main)**: Once verified healthy on `staging`, open a promotion PR from `staging` into `main`. The repository owner merges the promotion PR to update production `main`.
 3. **Anti-AI-Slop Standard**:
@@ -83,6 +85,8 @@ clang -target armv7-apple-ios6.0 \
 .venv/bin/python3 tools/fix_macho_ios6.py PhysicalAgent/PhysicalAgent_raw PhysicalAgent/PhysicalAgent
 
 # 3. Deploy, sign with BackBoard entitlements, and launch on device
+# Provision /var/mobile/Library/Preferences/com.physicalagent.edge.plist with
+# edge_token (from host TARS_EDGE_TOKEN; never hardcode in git) and edge_url.
 scp -i ~/.ssh/id_rsa_iphone -P 2222 PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
 scp -i ~/.ssh/id_rsa_iphone -P 2222 PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
 ssh iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && killall PhysicalAgent 2>/dev/null; sleep 1; uiopen physicalagent://"
