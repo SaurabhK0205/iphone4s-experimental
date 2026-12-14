@@ -93,7 +93,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     NSUInteger _activeStreamGen;
     NSUInteger _pendingWriteBytes;
     NSUInteger _pendingSendCount;
-    BOOL _networkThreadRunning;
+    volatile BOOL _networkThreadRunning;
     NSDictionary *_activeConfig;
     NSString *_endpointURL;
     NSString *_expectedAcceptKey;
@@ -467,7 +467,11 @@ static NSData *PABase64DecodeString(NSString *b64String) {
 
 - (void)enqueueJSONItemOnNetworkThread:(NSDictionary *)item {
     @synchronized(self) {
-        if (_pendingSendCount > 0) _pendingSendCount--;
+        if (_pendingSendCount > 0) {
+            _pendingSendCount--;
+        } else {
+            NSLog(@"[PAEdgeWS] Warning: _pendingSendCount underflow");
+        }
     }
     NSData *jsonData = nil;
     NSDictionary *jsonObject = [item objectForKey:@"json"];
@@ -778,7 +782,7 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         id<PAEdgeWebSocketClientDelegate> del = nil;
                         @synchronized(self) {
-                            if (streamGen == _connectionGen) {
+                            if (streamGen == _connectionGen && _isConnected) {
                                 del = _delegate;
                             }
                         }
