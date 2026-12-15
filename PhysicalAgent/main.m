@@ -1505,7 +1505,7 @@ static volatile int32_t s_activeProximityGen = 0;
     // Status Subtitle (Clean Sans, multi-line wrapped)
     _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 27, cardW - 44, 16)];
     _statusSubtitleLabel.backgroundColor = [UIColor clearColor];
-    _statusSubtitleLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    _statusSubtitleLabel.textColor = [UIColor colorWithWhite:0.52 alpha:1.0];
     _statusSubtitleLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:10.5];
     _statusSubtitleLabel.numberOfLines = 0;
     _statusSubtitleLabel.lineBreakMode = NSLineBreakByWordWrapping;
@@ -2264,15 +2264,17 @@ static volatile int32_t s_activeProximityGen = 0;
     CGFloat cardH = ClampF(27.0f + subH + 10.0f, 52.0f, 118.0f);
     CGFloat clampedSubH = cardH - 37.0f;
     CGFloat stageW = cardW + 32.0f;
-    void (^applyLayout)(void) = ^{
-        self->_thoughtCard.bounds = CGRectMake(0, 0, cardW, cardH);
-        self->_thoughtCard.center = CGPointMake(stageW * 0.5f, stageH - cardH * 0.5f - 18.0f);
-        self->_statusSubtitleLabel.frame = CGRectMake(30.0f, 27.0f, labelW, clampedSubH);
-    };
-    if (animated && !_reducedMotion) {
-        [UIView animateWithDuration:0.18 delay:0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:applyLayout completion:nil];
-    } else {
-        applyLayout();
+    CGFloat prevH = CGRectGetHeight(_thoughtCard.bounds);
+    _thoughtCard.bounds = CGRectMake(0, 0, cardW, cardH);
+    _thoughtCard.center = CGPointMake(stageW * 0.5f, stageH - cardH * 0.5f - 18.0f);
+    _statusSubtitleLabel.frame = CGRectMake(30.0f, 27.0f, labelW, clampedSubH);
+    if (animated && !_reducedMotion && fabsf((float)(cardH - prevH)) > 1.0f) {
+        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        pulse.fromValue = @(0.985f);
+        pulse.toValue = @(1.0f);
+        pulse.duration = 0.16;
+        pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        [_thoughtCard.layer addAnimation:pulse forKey:@"hudScaleSettling"];
     }
 }
 
@@ -3681,7 +3683,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
-    [self cleanupCurrentTTSFile];
+    if (_currentAudioPath && ![_currentAudioPath isEqualToString:path]) {
+        [self cleanupCurrentTTSFile];
+    }
     if (_micMeterTimer) {
         [_micMeterTimer invalidate];
         _micMeterTimer = nil;
@@ -3752,7 +3756,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)cleanupCurrentTTSFile {
     if (_currentAudioPath) {
-        if ([[_currentAudioPath lastPathComponent] hasPrefix:@"tars_edge_tts_"]) {
+        if ([_currentAudioPath hasPrefix:@"/tmp/tars_edge_tts_"]) {
             [[NSFileManager defaultManager] removeItemAtPath:_currentAudioPath error:nil];
         }
         [_currentAudioPath release];
@@ -5197,7 +5201,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         NSLog(@"[EdgeWS] Turn error: %@", json);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
         if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
-            _statusSubtitleLabel.text = [NSString stringWithFormat:@"Edge error: %@", errCode];
+            [self setStatusTitle:nil subtitle:[NSString stringWithFormat:@"Edge error: %@", errCode]];
         }
         [self setExpression:@"neutral"];
         [self scheduleWakeListenerRestart:0.8];
@@ -5226,7 +5230,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             [_edgeLastSpeech release];
             _edgeLastSpeech = [speech copy];
             if (_statusSubtitleLabel) {
-                _statusSubtitleLabel.text = speech;
+                [self setStatusTitle:nil subtitle:speech];
             }
         }
 

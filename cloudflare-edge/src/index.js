@@ -357,7 +357,7 @@ function parseWavChunks(buf) {
     buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
     buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45;
   if (!isRiff) {
-    return { fmtChunk: buf.subarray(12, 36), pcm: buf.subarray(44), hasHeader: false };
+    return null;
   }
 
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -387,8 +387,8 @@ function parseWavChunks(buf) {
     }
     pos = dataStart + size + (size % 2);
   }
-  if (!pcm || pcm.length === 0) return null;
-  return { fmtChunk, pcm, hasHeader: true };
+  if (!fmtChunk || fmtChunk.length < 24 || !pcm || pcm.length === 0) return null;
+  return { fmtChunk, pcm };
 }
 
 function concatWavBuffers(wavBuffers) {
@@ -396,41 +396,27 @@ function concatWavBuffers(wavBuffers) {
   const parsed = [];
   for (const buf of wavBuffers) {
     const item = parseWavChunks(buf);
-    if (item && item.pcm.length > 0) {
-      parsed.push(item);
-    }
+    if (!item) return null;
+    parsed.push(item);
   }
-  if (parsed.length === 0) return null;
 
-  const first = wavBuffers[0];
   const firstItem = parsed[0];
   let totalPcmLen = 0;
   for (const item of parsed) {
     totalPcmLen += item.pcm.length;
   }
 
-  if (!firstItem.hasHeader) {
-    const out = new Uint8Array(44 + totalPcmLen);
-    out.set(first.subarray(0, 44), 0);
-    const view = new DataView(out.buffer);
-    view.setUint32(4, 36 + totalPcmLen, true);
-    view.setUint32(40, totalPcmLen, true);
-    let offset = 44;
-    for (const item of parsed) {
-      out.set(item.pcm, offset);
-      offset += item.pcm.length;
-    }
-    return out;
-  }
-
   const fmt = firstItem.fmtChunk;
-  if (!fmt || fmt.length < 24) return null;
-  const headerLen = 12 + fmt.length + 8;
+  const fmtPad = fmt.length % 2;
+  const dataOffset = 12 + fmt.length + fmtPad;
+  const headerLen = dataOffset + 8;
   const out = new Uint8Array(headerLen + totalPcmLen);
   out.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
   out.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
   out.set(fmt, 12);
-  const dataOffset = 12 + fmt.length;
+  if (fmtPad === 1) {
+    out[12 + fmt.length] = 0;
+  }
   out.set([0x64, 0x61, 0x74, 0x61], dataOffset); // "data"
   const view = new DataView(out.buffer);
   view.setUint32(4, headerLen - 8 + totalPcmLen, true);
@@ -563,8 +549,13 @@ async function synthesizeSpeechB64(env, text, speaker = "draco") {
   }
   let clean = text.trim();
   if (clean.length > 480) {
-    const capped = splitSpeechChunks(clean, 480)[0] || clean.slice(0, 480);
-    clean = capped.trim();
+    const firstPart = splitSpeechChunks(clean, 480)[0] || clean.slice(0, 480);
+    if (firstPart.length >= 480 && !/[.!?]$/.test(firstPart)) {
+      const lastSpace = firstPart.lastIndexOf(" ");
+      clean = (lastSpace > 120 ? firstPart.slice(0, lastSpace) : firstPart).trim();
+    } else {
+      clean = firstPart.trim();
+    }
   }
   const groqVoice = speaker === "daniel" || speaker === "troy" ? speaker : null;
   if (groqVoice) {
