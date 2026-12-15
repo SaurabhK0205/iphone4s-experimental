@@ -43,6 +43,12 @@ ARCHITECTURE_REFERENCE.md
 .env
 .env.*
 !.env.example
+.dev.vars
+.dev.vars.*
 
 # Research repositories
 research_repos/
+
+# Cloudflare Wrangler local state
+.wrangler/
+cloudflare-edge/.wrangler/

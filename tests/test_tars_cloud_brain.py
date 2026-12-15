@@ -15,6 +15,7 @@ Tests:
 
 import json
 import os
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -42,7 +43,7 @@ class TestTarsCloudBrain(unittest.TestCase):
             "TARS_HUMOR_PERCENT", "TARS_HONESTY_PERCENT",
             "OPENROUTER_VISION_MODEL", "GEMINI_API_KEY",
             "GROQ_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID",
-            "OPENROUTER_API_KEY"
+            "OPENROUTER_API_KEY", "OPENROUTER_TEXT_MODEL"
         ):
             if key in os.environ:
                 self._saved_env[key] = os.environ.pop(key)
@@ -63,7 +64,7 @@ class TestTarsCloudBrain(unittest.TestCase):
             "TARS_HUMOR_PERCENT", "TARS_HONESTY_PERCENT",
             "OPENROUTER_VISION_MODEL", "GEMINI_API_KEY",
             "GROQ_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID",
-            "OPENROUTER_API_KEY"
+            "OPENROUTER_API_KEY", "OPENROUTER_TEXT_MODEL"
         ):
             if key in os.environ:
                 del os.environ[key]
@@ -128,6 +129,36 @@ class TestTarsCloudBrain(unittest.TestCase):
 
         action_invalid = self.brain._parse_action_json(json.dumps({"torch": "invalid"}))
         self.assertFalse(action_invalid["torch"])
+
+        for bad_value in (-1, -1.0, 2, 2.5, 0.0, float("nan"), float("inf")):
+            with self.subTest(value=bad_value):
+                action_bad = self.brain._parse_action_json(json.dumps({"torch": bad_value}))
+                self.assertFalse(action_bad["torch"])
+
+        for good_value in (1, 1.0):
+            with self.subTest(value=good_value):
+                action_good = self.brain._parse_action_json(json.dumps({"torch": good_value}))
+                self.assertTrue(action_good["torch"])
+
+    def test_parse_action_json_camera_contract(self):
+        front = self.brain._parse_action_json(json.dumps({"camera": "front"}))
+        self.assertEqual(front["camera"], "front")
+        back = self.brain._parse_action_json(json.dumps({"camera": "BACK"}))
+        self.assertEqual(back["camera"], "back")
+        for bad_value in (2, "side", None):
+            with self.subTest(value=bad_value):
+                action = self.brain._parse_action_json(json.dumps({"camera": bad_value}))
+                self.assertIsNone(action["camera"])
+        self.assertIsNone(self.brain._parse_action_json(json.dumps({"speech": "hello"}))["camera"])
+
+    def test_system_prompt_declares_camera_field(self):
+        prompt = self.brain._build_system_prompt()
+        self.assertIn('"camera": null', prompt)
+        self.assertIn('Set camera to front or back only when the user explicitly asks', prompt)
+
+    def test_parse_action_json_raw_fallback_has_camera(self):
+        action = self.brain._parse_action_json("freeform speech", allow_raw_fallback=True)
+        self.assertIsNone(action["camera"])
 
     def test_parse_action_json_markdown_block(self):
         raw = "```json\n{\n  \"speech\": \"Absolute honesty isn't always diplomatic.\",\n  \"expression\": \"happy\",\n  \"look_at\": [0.0, 0.0],\n  \"torch\": true,\n  \"haptic\": \"double\"\n}\n```"
@@ -385,35 +416,35 @@ class TestTarsCloudBrain(unittest.TestCase):
         t_srv = threading.Thread(target=server.handle_request, daemon=True)
         t_srv.start()
 
-        orig_getaddrinfo = socket.getaddrinfo
+        import tars_cloud_brain
+
+        real_getaddrinfo = tars_cloud_brain._DNS_RESOLVER
         dns_unblock_event = threading.Event()
 
         def slow_getaddrinfo(host, p, *args, **kwargs):
             if host == "127.0.0.1":
                 gai_called[0] = True
                 dns_unblock_event.wait(timeout=2.0)
-            return orig_getaddrinfo(host, p, *args, **kwargs)
+            return real_getaddrinfo(host, p, *args, **kwargs)
 
-        socket.getaddrinfo = slow_getaddrinfo
-        try:
+        with patch.object(tars_cloud_brain, "_DNS_RESOLVER", slow_getaddrinfo):
             start = time.monotonic()
             req = urllib.request.Request(f"http://127.0.0.1:{port}", data=b"payload", method="POST")
             with self.assertRaises(TimeoutError):
                 self.brain._urlopen_with_backoff(req, timeout=5.0, deadline=start + 0.8)
             elapsed = time.monotonic() - start
-            # Must abort around the 0.8s deadline, well before 2.0s DNS completion
             self.assertLess(elapsed, 1.3)
             self.assertTrue(gai_called[0])
 
-            # Unblock the slow getaddrinfo and allow worker thread to exit
             dns_unblock_event.set()
-            time.sleep(0.1)
-            # Verify server received zero transmitted requests
+            for _ in range(20):
+                if self.brain._worker_semaphore._value == 4:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(self.brain._worker_semaphore._value, 4)
             self.assertEqual(len(received_requests), 0)
-        finally:
-            dns_unblock_event.set()
-            socket.getaddrinfo = orig_getaddrinfo
-            server.server_close()
+        dns_unblock_event.set()
+        server.server_close()
 
     def test_worker_admission_limit_bounds_concurrent_workers(self):
         # Exhaust all available worker slots on the semaphore
@@ -538,10 +569,8 @@ class TestTarsCloudBrain(unittest.TestCase):
             for _ in range(4):
                 start = time.monotonic()
                 req = urllib.request.Request(f"https://127.0.0.1:{stall_port}")
-                try:
+                with self.assertRaises(TimeoutError):
                     self.brain._urlopen_with_backoff(req, timeout=5.0, deadline=start + 0.8)
-                except Exception:
-                    pass
 
             # Confirm all 4 worker slots recovered
             for _ in range(20):
@@ -831,8 +860,79 @@ class TestTarsCloudBrain(unittest.TestCase):
         companion.set_expression("neutral", duration=float("nan"))
         companion._send_cmd.assert_called_with({"command": "expression", "name": "neutral", "duration": 0.28})
 
+        companion._send_cmd.reset_mock()
         companion.set_expression("neutral", duration=-1.0)
         companion._send_cmd.assert_called_with({"command": "expression", "name": "neutral", "duration": 0.28})
+
+    def test_expression_overflow_duration_defaults(self):
+        from desk_companion import DeskCompanion
+        companion = DeskCompanion()
+        companion._send_cmd = MagicMock(return_value={"status": "ok"})
+        companion.set_expression("neutral", duration=10 ** 1000)
+        companion._send_cmd.assert_called_with({"command": "expression", "name": "neutral", "duration": 0.28})
+
+    def test_listen_and_think_duration_defaults_and_clamps(self):
+        from desk_companion import DeskCompanion
+        companion = DeskCompanion()
+        companion.set_status = MagicMock()
+        companion.set_expression = MagicMock()
+        companion.record_audio = MagicMock(return_value={"status": "error"})
+
+        for bad_value in (-1, 0, -0.5, float("nan"), float("inf"), 10 ** 1000, "bad"):
+            with self.subTest(value=bad_value):
+                companion.listen_and_think(duration=bad_value)
+                companion.record_audio.assert_called_with(duration=3.0)
+
+        companion.listen_and_think(duration=0.2)
+        companion.record_audio.assert_called_with(duration=0.5)
+        companion.listen_and_think(duration=100)
+        companion.record_audio.assert_called_with(duration=30.0)
+
+    def test_execute_tars_action_camera_capture(self):
+        from desk_companion import DeskCompanion
+        companion = DeskCompanion()
+        companion.vibrate = MagicMock(return_value={"status": "vibrated"})
+        companion.look_at = MagicMock(return_value={"status": "ok"})
+        companion.set_torch = MagicMock(return_value={"status": "ok"})
+        companion.set_expression = MagicMock(return_value={"status": "ok"})
+        companion.set_status = MagicMock()
+        companion.set_speaking = MagicMock()
+        companion.snapshot = MagicMock(return_value={"status": "ok", "local_file": "/tmp/tars_capture.jpg"})
+
+        action = {"speech": "", "expression": "neutral", "camera": "back"}
+        result = companion._execute_tars_action(action)
+        companion.snapshot.assert_called_once_with("back")
+        self.assertEqual(result["captured_image"], "/tmp/tars_capture.jpg")
+        self.assertNotIn("_device_errors", result)
+
+        companion.snapshot = MagicMock(return_value={"status": "error", "error": "camera_busy"})
+        failure = companion._execute_tars_action({"speech": "", "expression": "neutral", "camera": "front"})
+        self.assertIn("camera: camera_busy", failure["_device_errors"])
+
+    def test_download_failure_removes_partial_file(self):
+        from desk_companion import DeskCompanion
+        companion = DeskCompanion()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "capture.wav")
+
+            def fake_run(*args, **_kwargs):
+                dest = args[0][-1]
+                if not os.path.exists(dest):
+                    with open(dest, "wb") as handle:
+                        handle.write(b"partial")
+                return MagicMock(returncode=1, stderr=b"scp failed")
+
+            with patch("desk_companion.subprocess.run", side_effect=fake_run):
+                result = companion._download_file("/tmp/companion_capture.wav", target, retries=2)
+            self.assertEqual(result["error"], "scp_failed")
+            self.assertFalse(os.path.exists(target))
+
+            with open(target, "wb") as handle:
+                handle.write(b"original")
+            with patch("desk_companion.subprocess.run", side_effect=fake_run):
+                companion._download_file("/tmp/companion_capture.wav", target, retries=1)
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), b"original")
 
     def test_execute_tars_action_hardware_status_and_errors(self):
         from desk_companion import DeskCompanion
@@ -841,7 +941,7 @@ class TestTarsCloudBrain(unittest.TestCase):
         companion.vibrate = MagicMock(return_value={"status": "vibrated"})
         companion.look_at = MagicMock(return_value={"status": "ok", "x": 0.1, "y": -0.2})
         companion.set_torch = MagicMock(return_value={"status": "failed", "error": "hardware_unavailable"})
-        companion.set_expression = MagicMock()
+        companion.set_expression = MagicMock(return_value={"status": "ok"})
         companion.set_status = MagicMock()
         companion.set_speaking = MagicMock()
 
@@ -870,6 +970,96 @@ class TestTarsCloudBrain(unittest.TestCase):
         self.assertEqual(result.get("status"), "error")
         self.assertEqual(result.get("error"), "vision_capture_failed")
         self.assertNotIn("vision_status", result)
+
+    @patch("urllib.request.OpenerDirector.open")
+    def test_groq_user_agent_header(self, mock_urlopen):
+        mock_urlopen.return_value = make_mock_response({
+            "choices": [{"message": {"content": '{"speech": "Nominal", "expression": "neutral"}'}}]
+        })
+        self.brain._think_groq("Status", "sys_prompt", None, None, [])
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.get_header("User-agent"), "TARS-PhysicalAgent/1.0")
+
+        mock_urlopen.return_value = make_mock_response({"text": "Whisper audio test."})
+        self.brain._transcribe_groq(b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio.wav")
+        req_stt = mock_urlopen.call_args[0][0]
+        self.assertEqual(req_stt.get_header("User-agent"), "TARS-PhysicalAgent/1.0")
+
+    @patch("urllib.request.OpenerDirector.open")
+    def test_cloudflare_dict_response_handling(self, mock_urlopen):
+        # Cloudflare Workers AI can return result.response as an already parsed JSON dict
+        mock_urlopen.return_value = make_mock_response({
+            "result": {
+                "response": {
+                    "speech": "Parsed from dict response.",
+                    "expression": "skeptical"
+                }
+            }
+        })
+        action = self.brain._think_cloudflare("Status", "sys_prompt", None, None, [])
+        self.assertIsNotNone(action)
+        self.assertEqual(action["speech"], "Parsed from dict response.")
+        self.assertEqual(action["expression"], "skeptical")
+
+    @patch("urllib.request.OpenerDirector.open")
+    def test_cloudflare_empty_dict_response_raises_value_error(self, mock_urlopen):
+        mock_urlopen.return_value = make_mock_response({
+            "result": {
+                "response": {}
+            }
+        })
+        with self.assertRaises(ValueError):
+            self.brain._think_cloudflare("Status", "sys_prompt", None, None, [])
+
+    @patch("urllib.request.OpenerDirector.open")
+    def test_openrouter_default_text_model(self, mock_urlopen):
+        mock_urlopen.return_value = make_mock_response({
+            "choices": [{"message": {"content": '{"speech": "Nemotron online", "expression": "neutral"}'}}]
+        })
+        saved_model = os.environ.pop("OPENROUTER_TEXT_MODEL", None)
+        try:
+            self.brain._think_openrouter("Status", "sys_prompt", None, None, [])
+            req = mock_urlopen.call_args[0][0]
+            payload = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(payload["model"], "nvidia/nemotron-3.5-lightning:free")
+        finally:
+            if saved_model is not None:
+                os.environ["OPENROUTER_TEXT_MODEL"] = saved_model
+            else:
+                os.environ.pop("OPENROUTER_TEXT_MODEL", None)
+
+    def test_darwin_ssl_cert_file_auto_configured(self):
+        from tars_cloud_brain import load_dotenv
+        saved_ssl = os.environ.pop("SSL_CERT_FILE", None)
+        try:
+            with patch("sys.platform", "darwin"), patch("os.path.exists", return_value=True):
+                load_dotenv("/dev/null")
+                self.assertEqual(os.environ.get("SSL_CERT_FILE"), "/etc/ssl/cert.pem")
+        finally:
+            if saved_ssl is not None:
+                os.environ["SSL_CERT_FILE"] = saved_ssl
+            else:
+                os.environ.pop("SSL_CERT_FILE", None)
+
+    def test_darwin_custom_ssl_cert_preserved_from_dotenv(self):
+        from tars_cloud_brain import load_dotenv
+        saved_ssl = os.environ.pop("SSL_CERT_FILE", None)
+        try:
+            with tempfile.NamedTemporaryFile("w+", delete=False) as f:
+                f.write('SSL_CERT_FILE="/custom/cert.pem"\n')
+                tmp_path = f.name
+            try:
+                with patch("sys.platform", "darwin"), patch("os.path.exists", return_value=True):
+                    load_dotenv(tmp_path)
+                    self.assertEqual(os.environ.get("SSL_CERT_FILE"), "/custom/cert.pem")
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+        finally:
+            if saved_ssl is not None:
+                os.environ["SSL_CERT_FILE"] = saved_ssl
+            else:
+                os.environ.pop("SSL_CERT_FILE", None)
 
     def test_repository_zero_em_dashes(self):
         """Strict repository-wide verification of anti-AI-slop rule across all project files."""

@@ -89,6 +89,9 @@ Modern macOS Xcode dropped ARMv7 and legacy Mach-O support. We solved this with:
 3. **Mach-O Header Conversion**: `tools/fix_macho_ios6.py` patches modern `LC_MAIN` (`0x80000028`) into legacy `LC_UNIXTHREAD` (`0x5`, flavor 1, count 17) within Mach-O header padding, preserving section offsets and alignment.
 4. **Code Signing**: Jailbreak pseudo-codesigning via `ldid -S`.
 
+### Edge Credential Provisioning
+Provision the device Edge credential at `/var/mobile/Library/Preferences/com.physicalagent.edge.plist` with `edge_token` (from the host `TARS_EDGE_TOKEN` environment variable; never hardcode the value in git) and `edge_url`, then set the same `TARS_EDGE_TOKEN` in the Cloudflare Worker environment.
+
 ### Build & Deploy Command
 ```bash
 clang -target armv7-apple-ios6.0 \
@@ -97,8 +100,9 @@ clang -target armv7-apple-ios6.0 \
   -framework UIKit -framework Foundation -framework CoreGraphics \
   -framework QuartzCore -framework AVFoundation -framework AudioToolbox \
   -framework CoreMedia -framework CoreVideo -framework CoreMotion \
+  -framework Security \
   -Wl,-e,_start \
-  test_native/start.s PhysicalAgent/main.m \
+  test_native/start.s PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
   -o PhysicalAgent/PhysicalAgent_raw
 
 python3 tools/fix_macho_ios6.py PhysicalAgent/PhysicalAgent_raw PhysicalAgent/PhysicalAgent
