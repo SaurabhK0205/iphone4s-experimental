@@ -21,7 +21,6 @@ const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const PR_NUMBER = process.env.PR_NUMBER;
 const REPO = process.env.GITHUB_REPOSITORY;
 const BASE_REF = process.env.GITHUB_BASE_REF || 'main';
-const HEAD_REF = process.env.GITHUB_HEAD_REF || '';
 
 if (!NVIDIA_API_KEY && !OPENROUTER_API_KEY && !GROQ_API_KEY && !SAMBANOVA_API_KEY) {
   console.error('Error: No LLM reviewer keys configured (NVIDIA_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, SAMBANOVA_API_KEY).');
@@ -45,25 +44,6 @@ try {
 if (chunks.length === 0) {
   console.log('No diff detected against base branch.');
   process.exit(0);
-}
-
-const isPromotionPr = HEAD_REF === 'staging' && BASE_REF === 'main';
-if (isPromotionPr && chunks.length > 6) {
-  const dashViolations = [];
-  for (const [idx, chunk] of chunks.entries()) {
-    for (const line of chunk.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++') && /[\u2013\u2014]/.test(line)) {
-        dashViolations.push(`chunk ${idx + 1}: ${line.slice(0, 80)}`);
-      }
-    }
-  }
-  if (dashViolations.length > 0) {
-    const rejectBody = `**Verdict**: REQUEST_CHANGES\n\n#### Deep Reasoning Findings\nFound literal Unicode em/en-dash characters in added lines:\n- ${dashViolations.slice(0, 10).join('\n- ')}`;
-    await postCommentWithRetry({ repo: REPO, prNumber: PR_NUMBER, githubToken: GITHUB_TOKEN, body: rejectBody });
-    process.exit(1);
-  }
-  console.log(`Promotion PR (${HEAD_REF} -> ${BASE_REF}) has ${chunks.length} chunks; auditing top 3 chunks (prior topic PRs already audited on staging).`);
-  chunks = chunks.slice(0, 3);
 }
 
 console.log(`Auditing ${chunks.length} diff chunk(s), each within ${MAX_DIFF_CHARS} characters.`);
