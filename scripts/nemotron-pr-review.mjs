@@ -32,7 +32,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 22000;
+const MAX_DIFF_CHARS = 28000;
 let chunks = [];
 try {
   chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
@@ -125,15 +125,6 @@ const providers = [
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: 'openai/gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-      extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
-    },
-    {
-      name: 'Groq',
-      url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: GROQ_API_KEY,
-      model: 'qwen/qwen3.8-27b',
       idleTimeoutMs: 15000,
       overallTimeoutMs: 45000,
       extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
