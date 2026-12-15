@@ -1152,6 +1152,7 @@ static volatile int32_t s_activeProximityGen = 0;
     // Audio Microphone & Speaker Hardware
     AVAudioRecorder *_audioRecorder;
     AVAudioPlayer *_audioPlayer;
+    NSString *_currentAudioPath;
     NSTimer *_audioTimeoutTimer;
     NSTimer *_micMeterTimer;
     BOOL _isRecording;
@@ -1501,11 +1502,13 @@ static volatile int32_t s_activeProximityGen = 0;
     _hudMetaLabel.text = @"H75 | DRACO";
     [_thoughtCard addSubview:_hudMetaLabel];
 
-    // Status Subtitle (Clean Sans)
+    // Status Subtitle (Clean Sans, multi-line wrapped)
     _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 27, cardW - 44, 16)];
     _statusSubtitleLabel.backgroundColor = [UIColor clearColor];
-    _statusSubtitleLabel.textColor = [UIColor colorWithWhite:0.52 alpha:1.0];
+    _statusSubtitleLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
     _statusSubtitleLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:10.5];
+    _statusSubtitleLabel.numberOfLines = 0;
+    _statusSubtitleLabel.lineBreakMode = NSLineBreakByWordWrapping;
     _statusSubtitleLabel.text = @"Awaiting multimodal input";
     [_thoughtCard addSubview:_statusSubtitleLabel];
 
@@ -1968,8 +1971,7 @@ static volatile int32_t s_activeProximityGen = 0;
     [_scanlineOverlay setNeedsDisplay];
 
     CGFloat cardW = stageW - 32.0f;
-    _thoughtCard.bounds = CGRectMake(0, 0, cardW, 52.0f);
-    _thoughtCard.center = CGPointMake(stageW * 0.5f, stageH - 26.0f - 18.0f);
+    [self layoutThoughtCardForWidth:cardW stageHeight:stageH animated:NO];
 
     _statusBarPill.bounds = CGRectMake(0, 0, stageW - 32.0f, 28.0f);
     _statusBarPill.center = CGPointMake(stageW * 0.5f, 14.0f + 12.0f);
@@ -2250,11 +2252,41 @@ static volatile int32_t s_activeProximityGen = 0;
     }];
 }
 
+- (void)layoutThoughtCardForWidth:(CGFloat)cardW stageHeight:(CGFloat)stageH animated:(BOOL)animated {
+    if (!_thoughtCard || !_statusSubtitleLabel) return;
+    CGFloat labelW = MAX(80.0f, cardW - 44.0f);
+    NSString *sub = _statusSubtitleLabel.text ? _statusSubtitleLabel.text : @"";
+    CGSize constrained = CGSizeMake(labelW, 84.0f);
+    CGSize textSize = [sub sizeWithFont:_statusSubtitleLabel.font
+                      constrainedToSize:constrained
+                          lineBreakMode:NSLineBreakByWordWrapping];
+    CGFloat subH = MAX(16.0f, ceilf(textSize.height));
+    CGFloat cardH = ClampF(27.0f + subH + 10.0f, 52.0f, 118.0f);
+    CGFloat clampedSubH = cardH - 37.0f;
+    CGFloat stageW = cardW + 32.0f;
+    void (^applyLayout)(void) = ^{
+        self->_thoughtCard.bounds = CGRectMake(0, 0, cardW, cardH);
+        self->_thoughtCard.center = CGPointMake(stageW * 0.5f, stageH - cardH * 0.5f - 18.0f);
+        self->_statusSubtitleLabel.frame = CGRectMake(30.0f, 27.0f, labelW, clampedSubH);
+    };
+    if (animated && !_reducedMotion) {
+        [UIView animateWithDuration:0.18 delay:0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:applyLayout completion:nil];
+    } else {
+        applyLayout();
+    }
+}
+
 - (void)setStatusTitle:(NSString *)title subtitle:(NSString *)subtitle {
     [UIView transitionWithView:_thoughtCard duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
         if (title) self->_statusTitleLabel.text = title;
         if (subtitle) self->_statusSubtitleLabel.text = subtitle;
     } completion:nil];
+    CGRect stageBounds = _eyeContainer ? _eyeContainer.bounds : self.view.bounds;
+    CGFloat stageW = CGRectGetWidth(stageBounds);
+    CGFloat stageH = CGRectGetHeight(stageBounds);
+    if (stageW > 64.0f && stageH > 64.0f) {
+        [self layoutThoughtCardForWidth:(stageW - 32.0f) stageHeight:stageH animated:YES];
+    }
 }
 
 // ========================================================
@@ -3649,6 +3681,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self cleanupCurrentTTSFile];
     if (_micMeterTimer) {
         [_micMeterTimer invalidate];
         _micMeterTimer = nil;
@@ -3659,15 +3692,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setActive:NO error:nil];
     NSError *sessionErr = nil;
-    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayAndRecord
-                          withOptions:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionMixWithOthers)
+    BOOL catOk = [session setCategory:AVAudioSessionCategoryPlayback
+                          withOptions:AVAudioSessionCategoryOptionMixWithOthers
                                 error:&sessionErr];
     if (!catOk) {
-        NSLog(@"[TTS] PlayAndRecord setup failed (err=%@); falling back to Playback", sessionErr);
-        [session setActive:NO error:nil];
+        NSLog(@"[TTS] Playback+Mix setup failed (err=%@); retrying plain Playback", sessionErr);
         sessionErr = nil;
         if (![session setCategory:AVAudioSessionCategoryPlayback error:&sessionErr]) {
-            NSLog(@"[TTS] Playback fallback failed: %@", sessionErr);
+            NSLog(@"[TTS] Playback setup failed: %@", sessionErr);
             [self scheduleWakeListenerRestart:0.8];
             return NO;
         }
@@ -3699,6 +3731,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     BOOL started = [_audioPlayer play];
     NSLog(@"[TTS] play %@ started=%d duration=%.2fs", [path lastPathComponent], started, _audioPlayer.duration);
     if (started) {
+        [_currentAudioPath release];
+        _currentAudioPath = [path copy];
         [self setSpeaking:YES];
         [self setStatusTitle:@"AGENT SPEAKING //" subtitle:[path lastPathComponent]];
 
@@ -3714,6 +3748,16 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self scheduleWakeListenerRestart:0.8];
     }
     return started;
+}
+
+- (void)cleanupCurrentTTSFile {
+    if (_currentAudioPath) {
+        if ([[_currentAudioPath lastPathComponent] hasPrefix:@"tars_edge_tts_"]) {
+            [[NSFileManager defaultManager] removeItemAtPath:_currentAudioPath error:nil];
+        }
+        [_currentAudioPath release];
+        _currentAudioPath = nil;
+    }
 }
 
 #pragma mark - AVAudioPlayerDelegate
@@ -3735,6 +3779,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self cleanupCurrentTTSFile];
     [self scheduleWakeListenerRestart:0.8];
 }
 
@@ -3754,6 +3799,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self cleanupCurrentTTSFile];
     [self scheduleWakeListenerRestart:0.8];
 }
 
@@ -5456,6 +5502,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         [_audioPlayer release];
         _audioPlayer = nil;
     }
+    [self cleanupCurrentTTSFile];
     if (_proceduralDisplayLink) {
         [_proceduralDisplayLink invalidate];
         _proceduralDisplayLink = nil;

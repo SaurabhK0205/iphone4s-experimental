@@ -351,30 +351,94 @@ function splitSpeechChunks(text, maxLen = 200) {
   return chunks;
 }
 
-function concatWavBuffers(wavBuffers) {
-  if (!Array.isArray(wavBuffers) || wavBuffers.length === 0) return null;
-  const first = wavBuffers[0];
-  if (!first || first.length <= 44) return null;
-
-  const pcmParts = [first.subarray(44)];
-  let totalPcmLen = first.length - 44;
-  for (let i = 1; i < wavBuffers.length; i++) {
-    const buf = wavBuffers[i];
-    if (!buf || buf.length <= 44) continue;
-    const pcm = buf.subarray(44);
-    pcmParts.push(pcm);
-    totalPcmLen += pcm.length;
+function parseWavChunks(buf) {
+  if (!buf || buf.length <= 44) return null;
+  const isRiff =
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45;
+  if (!isRiff) {
+    return { fmtChunk: buf.subarray(12, 36), pcm: buf.subarray(44), hasHeader: false };
   }
 
-  const out = new Uint8Array(44 + totalPcmLen);
-  out.set(first.subarray(0, 44), 0);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pos = 12;
+  let fmtChunk = null;
+  let pcm = null;
+  while (pos + 8 <= buf.length) {
+    const id = String.fromCharCode(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+    const size = view.getUint32(pos + 4, true);
+    const dataStart = pos + 8;
+    if (id === "fmt ") {
+      const end = Math.min(buf.length, dataStart + size);
+      if (end > dataStart) {
+        fmtChunk = buf.subarray(pos, end);
+      }
+    } else if (id === "data") {
+      const dataEnd = (size === 0xffffffff || dataStart + size > buf.length)
+        ? buf.length
+        : dataStart + size;
+      if (dataEnd > dataStart) {
+        pcm = buf.subarray(dataStart, dataEnd);
+      }
+      break;
+    }
+    if (size === 0xffffffff || dataStart + size > buf.length) {
+      break;
+    }
+    pos = dataStart + size + (size % 2);
+  }
+  if (!pcm || pcm.length === 0) return null;
+  return { fmtChunk, pcm, hasHeader: true };
+}
+
+function concatWavBuffers(wavBuffers) {
+  if (!Array.isArray(wavBuffers) || wavBuffers.length === 0) return null;
+  const parsed = [];
+  for (const buf of wavBuffers) {
+    const item = parseWavChunks(buf);
+    if (item && item.pcm.length > 0) {
+      parsed.push(item);
+    }
+  }
+  if (parsed.length === 0) return null;
+
+  const first = wavBuffers[0];
+  const firstItem = parsed[0];
+  let totalPcmLen = 0;
+  for (const item of parsed) {
+    totalPcmLen += item.pcm.length;
+  }
+
+  if (!firstItem.hasHeader) {
+    const out = new Uint8Array(44 + totalPcmLen);
+    out.set(first.subarray(0, 44), 0);
+    const view = new DataView(out.buffer);
+    view.setUint32(4, 36 + totalPcmLen, true);
+    view.setUint32(40, totalPcmLen, true);
+    let offset = 44;
+    for (const item of parsed) {
+      out.set(item.pcm, offset);
+      offset += item.pcm.length;
+    }
+    return out;
+  }
+
+  const fmt = firstItem.fmtChunk;
+  if (!fmt || fmt.length < 24) return null;
+  const headerLen = 12 + fmt.length + 8;
+  const out = new Uint8Array(headerLen + totalPcmLen);
+  out.set([0x52, 0x49, 0x46, 0x46], 0); // "RIFF"
+  out.set([0x57, 0x41, 0x56, 0x45], 8); // "WAVE"
+  out.set(fmt, 12);
+  const dataOffset = 12 + fmt.length;
+  out.set([0x64, 0x61, 0x74, 0x61], dataOffset); // "data"
   const view = new DataView(out.buffer);
-  view.setUint32(4, 36 + totalPcmLen, true);
-  view.setUint32(40, totalPcmLen, true);
-  let offset = 44;
-  for (const part of pcmParts) {
-    out.set(part, offset);
-    offset += part.length;
+  view.setUint32(4, headerLen - 8 + totalPcmLen, true);
+  view.setUint32(dataOffset + 4, totalPcmLen, true);
+  let offset = headerLen;
+  for (const item of parsed) {
+    out.set(item.pcm, offset);
+    offset += item.pcm.length;
   }
   return out;
 }
@@ -494,10 +558,14 @@ async function synthesizeWithGoogleTranslateTTS(text) {
 }
 
 async function synthesizeSpeechB64(env, text, speaker = "draco") {
-  if (typeof text !== "string" || !text.trim() || text.length > 500) {
+  if (typeof text !== "string" || !text.trim()) {
     return null;
   }
-  const clean = text.trim();
+  let clean = text.trim();
+  if (clean.length > 480) {
+    const capped = splitSpeechChunks(clean, 480)[0] || clean.slice(0, 480);
+    clean = capped.trim();
+  }
   const groqVoice = speaker === "daniel" || speaker === "troy" ? speaker : null;
   if (groqVoice) {
     const orpheus = await synthesizeWithGroqOrpheus(env, clean, groqVoice);

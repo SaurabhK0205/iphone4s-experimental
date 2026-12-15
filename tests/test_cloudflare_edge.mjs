@@ -310,6 +310,47 @@ test("concatWavBuffers patches streaming 0xFFFFFFFF RIFF and data sizes for sing
   assert.equal(outView.getUint32(40, true), 20);
 });
 
+test("concatWavBuffers strips LIST metadata chunk and patches streaming 0xFFFFFFFF data size", () => {
+  const makeLavfWav = (pcmBytes) => {
+    const listPayloadLen = 26;
+    const total = 12 + 24 + 8 + listPayloadLen + 8 + pcmBytes.length;
+    const buf = new Uint8Array(total);
+    const enc = new TextEncoder();
+    buf.set(enc.encode("RIFF"), 0);
+    buf.set(enc.encode("WAVE"), 8);
+    buf.set(enc.encode("fmt "), 12);
+    const v = new DataView(buf.buffer);
+    v.setUint32(4, 0xffffffff, true);
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true);
+    v.setUint32(24, 24000, true);
+    v.setUint32(28, 48000, true);
+    v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    buf.set(enc.encode("LIST"), 36);
+    v.setUint32(40, listPayloadLen, true);
+    buf.set(enc.encode("INFOISFT"), 44);
+    const dataPos = 36 + 8 + listPayloadLen;
+    buf.set(enc.encode("data"), dataPos);
+    v.setUint32(dataPos + 4, 0xffffffff, true);
+    buf.set(pcmBytes, dataPos + 8);
+    return buf;
+  };
+  const pcm1 = new Uint8Array([1, 2, 3, 4]);
+  const pcm2 = new Uint8Array([5, 6, 7, 8]);
+  const fixed = edge.concatWavBuffers([makeLavfWav(pcm1), makeLavfWav(pcm2)]);
+  assert.ok(fixed instanceof Uint8Array);
+  assert.equal(fixed.length, 44 + 8);
+  const dec = new TextDecoder();
+  assert.equal(dec.decode(fixed.subarray(0, 4)), "RIFF");
+  assert.equal(dec.decode(fixed.subarray(36, 40)), "data");
+  const outView = new DataView(fixed.buffer);
+  assert.equal(outView.getUint32(4, true), 44);
+  assert.equal(outView.getUint32(40, true), 8);
+  assert.deepEqual(Array.from(fixed.subarray(44)), [1, 2, 3, 4, 5, 6, 7, 8]);
+});
+
 test("normalizeTarsAction maps skeptical aliases to the device skeptic preset", () => {
   const aliased = edge.normalizeTarsAction(JSON.stringify({ speech: "Doubtful.", expression: "skeptical" }));
   assert.equal(aliased.expression, "skeptic");
