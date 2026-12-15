@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Multi-provider deep-reasoning Pull Request Reviewer (Primary: NVIDIA NIM).
- * Falls back cleanly across OpenRouter :free, Groq, and SambaNova on 429/5xx.
+ * Multi-provider deep-reasoning Pull Request Reviewer (Primary: Groq gpt-oss-120b, SambaNova; Fallbacks: NVIDIA NIM, OpenRouter :free).
  */
 
 import {
@@ -99,14 +98,6 @@ const providers = [
       url: 'https://api.sambanova.ai/v1/chat/completions',
       apiKey: SAMBANOVA_API_KEY,
       model: 'gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-    },
-    {
-      name: 'SambaNova',
-      url: 'https://api.sambanova.ai/v1/chat/completions',
-      apiKey: SAMBANOVA_API_KEY,
-      model: 'GLM-5.3',
       idleTimeoutMs: 15000,
       overallTimeoutMs: 45000,
     },
