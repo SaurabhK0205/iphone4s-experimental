@@ -82,6 +82,35 @@ Followed by:
 - [x or ] Hardware & Concurrency Safety`;
 
 const providers = [
+  ...(GROQ_API_KEY ? [
+    {
+      name: 'Groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: GROQ_API_KEY,
+      model: 'openai/gpt-oss-120b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
+      extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
+    },
+  ] : []),
+  ...(SAMBANOVA_API_KEY ? [
+    {
+      name: 'SambaNova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      apiKey: SAMBANOVA_API_KEY,
+      model: 'gpt-oss-120b',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
+    },
+    {
+      name: 'SambaNova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      apiKey: SAMBANOVA_API_KEY,
+      model: 'GLM-5.3',
+      idleTimeoutMs: 15000,
+      overallTimeoutMs: 45000,
+    },
+  ] : []),
   ...(NVIDIA_API_KEY ? [
     {
       name: 'NVIDIA NIM',
@@ -117,35 +146,6 @@ const providers = [
         'HTTP-Referer': `https://github.com/${REPO}`,
         'X-Title': 'PhysicalAgent-PR-Reviewer',
       },
-    },
-  ] : []),
-  ...(GROQ_API_KEY ? [
-    {
-      name: 'Groq',
-      url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: GROQ_API_KEY,
-      model: 'openai/gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-      extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
-    },
-  ] : []),
-  ...(SAMBANOVA_API_KEY ? [
-    {
-      name: 'SambaNova',
-      url: 'https://api.sambanova.ai/v1/chat/completions',
-      apiKey: SAMBANOVA_API_KEY,
-      model: 'gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-    },
-    {
-      name: 'SambaNova',
-      url: 'https://api.sambanova.ai/v1/chat/completions',
-      apiKey: SAMBANOVA_API_KEY,
-      model: 'GLM-5.3',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
     },
   ] : []),
 ];
