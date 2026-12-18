@@ -36,9 +36,9 @@
      1. **CodeRabbit AI** (`.coderabbit.yaml`)
      2. **Sourcery AI** and **Cubic AI** (hosted GitHub Apps)
      3. **Qodo PR-Agent** (`.github/workflows/pr-agent.yml`)
-     4. **NVIDIA Nemotron 3 Ultra 550B Auditor** (`scripts/nemotron-pr-review.mjs`)
+     4. **Deep Reasoning Auditor** (`scripts/nemotron-pr-review.mjs`, prioritizing Groq `openai/gpt-oss-120b` and SambaNova with NVIDIA NIM and OpenRouter fallbacks)
    - Gemini Code Auditor is disabled in CI to preserve quota for the live companion. `scripts/gemini-pr-review.mjs` can still be run manually.
-   - Both local auditor scripts split diffs above 300,000 characters into per-file chunks. Every chunk must receive a usable review; an unreviewed chunk fails closed.
+   - `scripts/nemotron-pr-review.mjs` splits diffs above `28,000` characters into per-file chunks (`scripts/gemini-pr-review.mjs` uses `300,000` characters). Every chunk must receive a usable review; an unreviewed chunk fails closed.
    - **Step 4 (Hardware Verification)**: Verify on physical iPhone 4S hardware over USB and Wi-Fi before merging to `staging`.
    - **Step 5 (Promotion to Main)**: Once verified healthy on `staging`, open a promotion PR from `staging` into `main`. The repository owner merges the promotion PR to update production `main`.
 3. **Anti-AI-Slop Standard**:
