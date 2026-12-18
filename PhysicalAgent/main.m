@@ -1234,7 +1234,6 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimeInterval _lastShakeEpisodeTime;
     NSTimeInterval _lastObstructionEpisodeTime;
     NSTimeInterval _lastBlowEpisodeTime;
-    NSTimeInterval _lastBlowDetectTime;
     NSTimeInterval _lastSpontaneousRoastTime;
     NSTimeInterval _sulkingUntil;
     NSTimeInterval _lastProactiveGlanceTime;
@@ -1267,8 +1266,6 @@ static volatile int32_t s_activeProximityGen = 0;
     NSUInteger _wakeGen;
     float _wakeNoiseFloorDB;
     float _wakePeakSpeechDB;
-    NSUInteger _wakeBlowStreak;
-    BOOL _wakeBlowNeedsRearm;
     BOOL _edgeWakeCheckSupported;
     NSString *_lastCapturedPhotoPath;
 }
@@ -4617,16 +4614,26 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     float rms = (float)sqrt(sumSq / (double)count);
     float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -96.0f;
     NSTimeInterval now = CACurrentMediaTime();
+    static NSUInteger s_blowGen = 0;
+    static NSUInteger s_wakeBlowStreak = 0;
+    static BOOL s_wakeBlowNeedsRearm = NO;
+    static NSTimeInterval s_lastBlowDetectTime = 0.0;
+    if (s_blowGen != _wakeGen) {
+        s_blowGen = _wakeGen;
+        s_wakeBlowStreak = 0;
+        s_wakeBlowNeedsRearm = NO;
+    }
+
     float nearClipRatio = (float)nearClipSamples / (float)count;
     float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
     BOOL isBlowBuffer = (dbfs >= -13.5f) && (nearClipRatio >= 0.05f || zcrRatio <= 0.14f);
     if (dbfs >= -16.0f) {
         NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%lu",
-              dbfs, nearClipRatio, zcrRatio, (unsigned long)(isBlowBuffer ? _wakeBlowStreak + 1 : 0));
+              dbfs, nearClipRatio, zcrRatio, (unsigned long)(isBlowBuffer ? s_wakeBlowStreak + 1 : 0));
     }
     if (isBlowBuffer) {
-        _wakeBlowStreak++;
-        if (_wakeBlowNeedsRearm) {
+        s_wakeBlowStreak++;
+        if (s_wakeBlowNeedsRearm) {
             if (_wakeSpeechActive) {
                 _wakeSpeechActive = NO;
                 _wakeSpeechSampleCount = 0;
@@ -4637,9 +4644,9 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             _wakeRingWritePos = 0;
             return;
         }
-        if (_wakeBlowStreak >= 4) {
-            _wakeBlowNeedsRearm = YES;
-            _wakeBlowStreak = 0;
+        if (s_wakeBlowStreak >= 4) {
+            s_wakeBlowNeedsRearm = YES;
+            s_wakeBlowStreak = 0;
             if (_wakeSpeechActive) {
                 _wakeSpeechActive = NO;
                 _wakeSpeechSampleCount = 0;
@@ -4648,8 +4655,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             }
             _wakeRingFilled = 0;
             _wakeRingWritePos = 0;
-            if (_lastBlowDetectTime == 0.0 || (now - _lastBlowDetectTime) >= 8.0) {
-                _lastBlowDetectTime = now;
+            if (s_lastBlowDetectTime == 0.0 || (now - s_lastBlowDetectTime) >= 8.0) {
+                s_lastBlowDetectTime = now;
                 NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
                 DeskCompanionViewController *strongSelf = [self retain];
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -4662,8 +4669,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             return;
         }
     } else {
-        _wakeBlowStreak = 0;
-        _wakeBlowNeedsRearm = NO;
+        s_wakeBlowStreak = 0;
+        s_wakeBlowNeedsRearm = NO;
     }
 
     float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
@@ -4984,8 +4991,6 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         AudioQueueDispose(_wakeQueue, true);
         _wakeQueue = NULL;
     }
-    _wakeBlowStreak = 0;
-    _wakeBlowNeedsRearm = NO;
     for (int i = 0; i < kWakeNumQueueBufs; i++) {
         _wakeQueueBuffers[i] = NULL;
     }
