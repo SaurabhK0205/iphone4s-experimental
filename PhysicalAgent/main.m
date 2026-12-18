@@ -4075,13 +4075,16 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _pendingProactiveResponse = NO;
         _ignoreStreak++;
         if (_ignoreStreak % 2 == 0) {
-            [self emitEdgeEvent:@"ignored_prompt" requestQuip:(_ignoreStreak >= 2)];
+            [self emitEdgeEvent:@"ignored_prompt" requestQuip:NO];
         }
     }
 
+    if (_lastSpontaneousRoastTime == 0.0) {
+        _lastSpontaneousRoastTime = now;
+    }
     if (_edgeClient && _edgeClient.isConnected && !_isSpeaking && !_wakeSpeechActive && !_wakeUtteranceInFlight &&
-        (now - _lastActivityTime) >= 35.0 && (now - _lastSpontaneousRoastTime) >= 120.0 &&
-        (now - _lastEdgeQuipTime) >= 60.0) {
+        (now - _lastActivityTime) >= 35.0 && (now - _lastSpontaneousRoastTime) >= 5400.0 &&
+        (now - _lastEdgeQuipTime) >= 300.0) {
         _lastSpontaneousRoastTime = now;
         [self emitEdgeEvent:@"spontaneous_roast" requestQuip:YES];
     }
