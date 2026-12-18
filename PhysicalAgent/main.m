@@ -4976,8 +4976,6 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
     _wakeActiveVoiceSamples = 0;
-    _wakeBlowStreak = 0;
-    _wakeBlowNeedsRearm = NO;
     _wakeGen++;
 
     if (_wakeQueue) {
@@ -4985,6 +4983,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         AudioQueueDispose(_wakeQueue, true);
         _wakeQueue = NULL;
     }
+    _wakeBlowStreak = 0;
+    _wakeBlowNeedsRearm = NO;
     for (int i = 0; i < kWakeNumQueueBufs; i++) {
         _wakeQueueBuffers[i] = NULL;
     }
