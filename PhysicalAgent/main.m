@@ -4612,7 +4612,11 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     NSTimeInterval now = CACurrentMediaTime();
     float nearClipRatio = (float)nearClipSamples / (float)count;
     float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
-    BOOL isBlowBuffer = (dbfs >= -11.5f) && (nearClipRatio >= 0.05f) && (zcrRatio <= 0.18f);
+    BOOL isBlowBuffer = (dbfs >= -13.5f);
+    if (dbfs >= -16.0f) {
+        NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%lu",
+              dbfs, nearClipRatio, zcrRatio, (unsigned long)(isBlowBuffer ? _wakeBlowStreak + 1 : 0));
+    }
     if (isBlowBuffer) {
         _wakeBlowStreak++;
         if (_wakeSpeechActive) {
