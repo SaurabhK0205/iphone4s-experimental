@@ -90,7 +90,14 @@ Modern macOS Xcode dropped ARMv7 and legacy Mach-O support. We solved this with:
 4. **Code Signing**: Jailbreak pseudo-codesigning via `ldid -S`.
 
 ### Edge Credential Provisioning
-Provision the device Edge credential at `/var/mobile/Library/Preferences/com.physicalagent.edge.plist` with `edge_token` (from the host `TARS_EDGE_TOKEN` environment variable; never hardcode the value in git) and `edge_url`, then set the same `TARS_EDGE_TOKEN` in the Cloudflare Worker environment.
+Provision the device Edge credential at `/var/mobile/Library/Preferences/com.physicalagent.edge.plist` with `edge_token` (from the host `TARS_EDGE_TOKEN` environment variable; never hardcode the value in git) and `edge_url`, then set the same `TARS_EDGE_TOKEN` in the Cloudflare Worker environment. Once provisioned, `PhysicalAgent.app` connects directly over Wi-Fi (`wss://`) to the Cloudflare Edge Worker (`TarsSession` Durable Object) for hands-free wake listening, STT, LLM reasoning, vision, and TTS voice playback without requiring the Mac host to stay plugged in.
+
+### Appliance Auto-Launch on Boot (Optional)
+Ensure the USB SSH forwarder (`iproxy 2222 22`, or `./start_companion.sh`) is running first, then stage and atomically install the `LaunchDaemon`:
+```bash
+scp -i ~/.ssh/id_rsa_iphone -P 2222 deploy/com.antigravity.physicalagent.autolaunch.plist root@127.0.0.1:/tmp/com.antigravity.physicalagent.autolaunch.plist.tmp
+ssh -i ~/.ssh/id_rsa_iphone -p 2222 root@127.0.0.1 "chmod 644 /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && chown root:wheel /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && mv /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp /Library/LaunchDaemons/com.antigravity.physicalagent.autolaunch.plist"
+```
 
 ### Build & Deploy Command
 ```bash
