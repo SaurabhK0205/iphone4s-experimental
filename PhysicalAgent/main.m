@@ -2563,6 +2563,7 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
     static SystemSoundID s_soundChirp = 0;
     static SystemSoundID s_soundConfirm = 0;
     static SystemSoundID s_soundTink = 0;
+    static SystemSoundID s_soundBeep = 0;
 
     SystemSoundID targetID = 0;
     NSString *soundFile = nil;
@@ -2596,8 +2597,13 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
     else if ([name isEqualToString:@"shutter"]) soundFile = @"photoShutter.caf";
     else if ([name isEqualToString:@"tweet"]) soundFile = @"tweet_sent.caf";
     else if ([name isEqualToString:@"mail"]) soundFile = @"new-mail.caf";
-    else if ([name isEqualToString:@"beep"]) soundFile = @"beep-beep.caf";
-    else if ([name isEqualToString:@"alarm"]) soundFile = @"alarm.caf";
+    else if ([name isEqualToString:@"beep"]) {
+        if (s_soundBeep == 0) {
+            NSString *p = @"/System/Library/Audio/UISounds/beep-beep.caf";
+            AudioServicesCreateSystemSoundID((CFURLRef)[NSURL fileURLWithPath:p], &s_soundBeep);
+        }
+        targetID = s_soundBeep;
+    } else if ([name isEqualToString:@"alarm"]) soundFile = @"alarm.caf";
     else soundFile = @"jbl_confirm.caf";
 
     if (targetID != 0) {
@@ -4612,35 +4618,48 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     NSTimeInterval now = CACurrentMediaTime();
     float nearClipRatio = (float)nearClipSamples / (float)count;
     float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
-    BOOL isBlowBuffer = (dbfs >= -13.5f);
+    BOOL isBlowBuffer = (dbfs >= -13.5f) && (nearClipRatio >= 0.05f || zcrRatio <= 0.14f);
     if (dbfs >= -16.0f) {
         NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%lu",
               dbfs, nearClipRatio, zcrRatio, (unsigned long)(isBlowBuffer ? _wakeBlowStreak + 1 : 0));
     }
     if (isBlowBuffer) {
         _wakeBlowStreak++;
-        if (_wakeSpeechActive) {
-            _wakeSpeechActive = NO;
-            _wakeSpeechSampleCount = 0;
-            _wakeActiveVoiceSamples = 0;
-            _wakePeakSpeechDB = -96.0f;
+        if (_wakeBlowNeedsRearm) {
+            if (_wakeSpeechActive) {
+                _wakeSpeechActive = NO;
+                _wakeSpeechSampleCount = 0;
+                _wakeActiveVoiceSamples = 0;
+                _wakePeakSpeechDB = -96.0f;
+            }
+            _wakeRingFilled = 0;
+            _wakeRingWritePos = 0;
+            return;
         }
-        _wakeRingFilled = 0;
-        _wakeRingWritePos = 0;
-        if (!_wakeBlowNeedsRearm && _wakeBlowStreak >= 4 && (_lastBlowDetectTime == 0.0 || (now - _lastBlowDetectTime) >= 8.0)) {
+        if (_wakeBlowStreak >= 4) {
             _wakeBlowNeedsRearm = YES;
             _wakeBlowStreak = 0;
-            _lastBlowDetectTime = now;
-            NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
-            DeskCompanionViewController *strongSelf = [self retain];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [strongSelf registerUserActivityWithReason:@"mic_blow"];
-                [strongSelf setWakeListeningVisualState:NO levelDB:-60.0f];
-                [strongSelf handleBehaviourMicBlow];
-                [strongSelf release];
-            });
+            if (_wakeSpeechActive) {
+                _wakeSpeechActive = NO;
+                _wakeSpeechSampleCount = 0;
+                _wakeActiveVoiceSamples = 0;
+                _wakePeakSpeechDB = -96.0f;
+            }
+            _wakeRingFilled = 0;
+            _wakeRingWritePos = 0;
+            if (_lastBlowDetectTime == 0.0 || (now - _lastBlowDetectTime) >= 8.0) {
+                _lastBlowDetectTime = now;
+                NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
+                DeskCompanionViewController *strongSelf = [self retain];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [strongSelf registerUserActivityWithReason:@"mic_blow"];
+                    [strongSelf setWakeListeningVisualState:NO levelDB:-60.0f];
+                    [strongSelf handleBehaviourMicBlow];
+                    [strongSelf release];
+                });
+            }
+            return;
         }
-        return;
     } else {
         _wakeBlowStreak = 0;
         _wakeBlowNeedsRearm = NO;
