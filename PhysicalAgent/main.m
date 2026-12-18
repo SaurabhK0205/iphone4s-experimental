@@ -4,6 +4,8 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMotion/CoreMotion.h>
 #import "PAEdgeWebSocketClient.h"
+#import "PAWakeBlowDetector.h"
+#import "PACommandValidator.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1264,6 +1266,7 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimer *_wakeRestartTimer;
     NSTimer *_wakeResponseTimer;
     NSUInteger _wakeGen;
+    PAMicBlowState _micBlowState;
     float _wakeNoiseFloorDB;
     float _wakePeakSpeechDB;
     BOOL _edgeWakeCheckSupported;
@@ -1630,6 +1633,7 @@ static volatile int32_t s_activeProximityGen = 0;
     _wakeQueue = NULL;
     _wakeRingBuffer = NULL;
     _wakeGen = 0;
+    PAMicBlowStateReset(&_micBlowState, 0);
     _wakeNoiseFloorDB = -52.0f;
     _wakePeakSpeechDB = -96.0f;
     _edgeWakeCheckSupported = NO;
@@ -4588,89 +4592,45 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
     if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
 
-    double sumSq = 0.0;
-    NSUInteger nearClipSamples = 0;
-    NSUInteger zeroCrossings = 0;
-    int16_t prevSample = samples[0];
     for (NSUInteger i = 0; i < count; i++) {
-        int16_t raw = samples[i];
-        int absVal = raw < 0 ? -((int)raw) : (int)raw;
-        if (absVal >= 22000) {
-            nearClipSamples++;
-        }
-        if (i > 0 && ((raw >= 0 && prevSample < 0) || (raw < 0 && prevSample >= 0))) {
-            zeroCrossings++;
-        }
-        prevSample = raw;
-        double s = (double)raw / 32768.0;
-        sumSq += s * s;
-        _wakeRingBuffer[_wakeRingWritePos] = raw;
+        _wakeRingBuffer[_wakeRingWritePos] = samples[i];
         _wakeRingWritePos = (_wakeRingWritePos + 1) % kWakeRingSamples;
         if (_wakeRingFilled < kWakeRingSamples) {
             _wakeRingFilled++;
         }
     }
 
-    float rms = (float)sqrt(sumSq / (double)count);
-    float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -96.0f;
+    PAMicBlowMetrics metrics = PAMicBlowAnalyzeSamples(samples, (size_t)count);
+    float dbfs = metrics.dbfs;
     NSTimeInterval now = CACurrentMediaTime();
-    static NSUInteger s_blowGen = 0;
-    static NSUInteger s_wakeBlowStreak = 0;
-    static BOOL s_wakeBlowNeedsRearm = NO;
-    static NSTimeInterval s_lastBlowDetectTime = 0.0;
-    if (s_blowGen != _wakeGen) {
-        s_blowGen = _wakeGen;
-        s_wakeBlowStreak = 0;
-        s_wakeBlowNeedsRearm = NO;
-    }
-
-    float nearClipRatio = (float)nearClipSamples / (float)count;
-    float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
-    BOOL isBlowBuffer = (dbfs >= -13.5f) && (nearClipRatio >= 0.05f || zcrRatio <= 0.14f);
+    PAMicBlowDecision blowDecision = PAMicBlowEvaluateBuffer(&_micBlowState, (uint32_t)_wakeGen, metrics, now);
     if (dbfs >= -16.0f) {
-        NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%lu",
-              dbfs, nearClipRatio, zcrRatio, (unsigned long)(isBlowBuffer ? s_wakeBlowStreak + 1 : 0));
+        NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%u",
+              dbfs, metrics.nearClipRatio, metrics.zcrRatio, (unsigned)_micBlowState.streak);
     }
-    if (isBlowBuffer) {
-        s_wakeBlowStreak++;
-        if (s_wakeBlowNeedsRearm) {
-            if (_wakeSpeechActive) {
-                _wakeSpeechActive = NO;
-                _wakeSpeechSampleCount = 0;
-                _wakeActiveVoiceSamples = 0;
-                _wakePeakSpeechDB = -96.0f;
-            }
-            _wakeRingFilled = 0;
-            _wakeRingWritePos = 0;
-            return;
+    if (blowDecision.shouldClearRing) {
+        if (_wakeSpeechActive) {
+            _wakeSpeechActive = NO;
+            _wakeSpeechSampleCount = 0;
+            _wakeActiveVoiceSamples = 0;
+            _wakePeakSpeechDB = -96.0f;
         }
-        if (s_wakeBlowStreak >= 4) {
-            s_wakeBlowNeedsRearm = YES;
-            s_wakeBlowStreak = 0;
-            if (_wakeSpeechActive) {
-                _wakeSpeechActive = NO;
-                _wakeSpeechSampleCount = 0;
-                _wakeActiveVoiceSamples = 0;
-                _wakePeakSpeechDB = -96.0f;
-            }
-            _wakeRingFilled = 0;
-            _wakeRingWritePos = 0;
-            if (s_lastBlowDetectTime == 0.0 || (now - s_lastBlowDetectTime) >= 8.0) {
-                s_lastBlowDetectTime = now;
-                NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
-                DeskCompanionViewController *strongSelf = [self retain];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [strongSelf registerUserActivityWithReason:@"mic_blow"];
-                    [strongSelf setWakeListeningVisualState:NO levelDB:-60.0f];
-                    [strongSelf handleBehaviourMicBlow];
-                    [strongSelf release];
-                });
-            }
-            return;
-        }
-    } else {
-        s_wakeBlowStreak = 0;
-        s_wakeBlowNeedsRearm = NO;
+        _wakeRingFilled = 0;
+        _wakeRingWritePos = 0;
+    }
+    if (blowDecision.shouldTriggerEvent) {
+        NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)",
+              dbfs, metrics.nearClipRatio, metrics.zcrRatio);
+        DeskCompanionViewController *strongSelf = [self retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf registerUserActivityWithReason:@"mic_blow"];
+            [strongSelf setWakeListeningVisualState:NO levelDB:-60.0f];
+            [strongSelf handleBehaviourMicBlow];
+            [strongSelf release];
+        });
+    }
+    if (blowDecision.suppressSpeech) {
+        return;
     }
 
     float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
@@ -4945,6 +4905,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
 
     _wakeGen++;
+    PAMicBlowStateReset(&_micBlowState, (uint32_t)_wakeGen);
     _wakeListeningActive = YES;
 
     UInt32 bufBytes = kWakeBufSamples * sizeof(int16_t);
@@ -4985,6 +4946,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechSampleCount = 0;
     _wakeActiveVoiceSamples = 0;
     _wakeGen++;
+    PAMicBlowStateReset(&_micBlowState, (uint32_t)_wakeGen);
 
     if (_wakeQueue) {
         AudioQueueStop(_wakeQueue, true);
@@ -5890,7 +5852,8 @@ static void *SocketServerThread(void *arg) {
                         configuredToken = [[[NSProcessInfo processInfo] environment] objectForKey:@"PHYSICAL_AGENT_AUTH_TOKEN"];
                     }
                     if (configuredToken && [configuredToken length] > 0) {
-                        NSString *token = [cmdDict objectForKey:@"token"];
+                        id rawToken = [cmdDict objectForKey:@"token"];
+                        NSString *token = [rawToken isKindOfClass:[NSString class]] ? (NSString *)rawToken : nil;
                         if (!token || ![token isEqualToString:configuredToken]) {
                             NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Command authentication required"};
                             NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
@@ -5900,12 +5863,26 @@ static void *SocketServerThread(void *arg) {
                         }
                     }
 
-                    NSString *command = [cmdDict objectForKey:@"command"];
                     BOOL handledAsynchronously = NO;
 
                     BOOL hasConfiguredToken = (configuredToken && [configuredToken length] > 0);
                     if (!hasConfiguredToken && !isLoopback) {
                         NSDictionary *errResp = @{@"status": @"error", @"error": @"unauthorized", @"message": @"Loopback or configured token required for sensitive commands"};
+                        NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
+                        SafeSendAndClose(ctx, errData);
+                        [ctx release];
+                        return;
+                    }
+
+                    NSString *valErr = nil;
+                    NSString *valDetails = nil;
+                    NSString *command = PAValidateCommandPayload(cmdDict, &valErr, &valDetails);
+                    if (!command) {
+                        NSDictionary *errResp = @{
+                            @"status": @"error",
+                            @"error": valErr ? valErr : @"invalid_command",
+                            @"details": valDetails ? valDetails : @"command validation failed"
+                        };
                         NSData *errData = [NSJSONSerialization dataWithJSONObject:errResp options:0 error:nil];
                         SafeSendAndClose(ctx, errData);
                         [ctx release];
