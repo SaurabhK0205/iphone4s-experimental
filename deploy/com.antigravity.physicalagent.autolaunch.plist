@@ -10,9 +10,14 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>i=0; while [ $i -lt 6 ]; do /bin/sleep 5; /usr/bin/uiopen physicalagent:// &amp;&amp; exit 0; i=$((i+1)); done</string>
+		<string>i=0; while [ $i -lt 36 ]; do /usr/bin/killall -0 PhysicalAgent 2&gt;/dev/null &amp;&amp; exit 0; /bin/sleep 5; /usr/bin/uiopen physicalagent:// &gt;/dev/null 2&gt;&amp;1 || true; /bin/sleep 2; /usr/bin/killall -0 PhysicalAgent 2&gt;/dev/null &amp;&amp; exit 0; i=$((i+1)); done; exit 1</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
 </dict>
 </plist>
