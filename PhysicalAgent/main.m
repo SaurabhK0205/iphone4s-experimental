@@ -2598,10 +2598,11 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
     else if ([name isEqualToString:@"tweet"]) soundFile = @"tweet_sent.caf";
     else if ([name isEqualToString:@"mail"]) soundFile = @"new-mail.caf";
     else if ([name isEqualToString:@"beep"]) {
-        if (s_soundBeep == 0) {
+        static dispatch_once_t onceBeep;
+        dispatch_once(&onceBeep, ^{
             NSString *p = @"/System/Library/Audio/UISounds/beep-beep.caf";
             AudioServicesCreateSystemSoundID((CFURLRef)[NSURL fileURLWithPath:p], &s_soundBeep);
-        }
+        });
         targetID = s_soundBeep;
     } else if ([name isEqualToString:@"alarm"]) soundFile = @"alarm.caf";
     else soundFile = @"jbl_confirm.caf";
