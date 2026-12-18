@@ -1229,9 +1229,12 @@ static volatile int32_t s_activeProximityGen = 0;
     float _localCuriosity;
     NSUInteger _recentShakeCount;
     NSUInteger _recentObstructionCount;
+    NSUInteger _recentBlowCount;
     NSUInteger _ignoreStreak;
     NSTimeInterval _lastShakeEpisodeTime;
     NSTimeInterval _lastObstructionEpisodeTime;
+    NSTimeInterval _lastBlowEpisodeTime;
+    NSTimeInterval _lastSpontaneousRoastTime;
     NSTimeInterval _sulkingUntil;
     NSTimeInterval _lastProactiveGlanceTime;
     NSTimeInterval _lastEdgeQuipTime;
@@ -1263,6 +1266,7 @@ static volatile int32_t s_activeProximityGen = 0;
     NSUInteger _wakeGen;
     float _wakeNoiseFloorDB;
     float _wakePeakSpeechDB;
+    NSUInteger _wakeBlowStreak;
     BOOL _edgeWakeCheckSupported;
     NSString *_lastCapturedPhotoPath;
 }
@@ -3994,6 +3998,32 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [self emitEdgeEvent:@"obstruction" requestQuip:(_recentObstructionCount >= 2)];
 }
 
+- (void)handleBehaviourMicBlow {
+    NSTimeInterval now = CACurrentMediaTime();
+    if (_lastBlowEpisodeTime == 0.0 || (now - _lastBlowEpisodeTime) > 60.0) {
+        _recentBlowCount = 1;
+    } else {
+        _recentBlowCount++;
+    }
+    _lastBlowEpisodeTime = now;
+    _localAnnoyance = fminf(100.0f, _localAnnoyance + 22.0f);
+    _pendingProactiveResponse = NO;
+
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    [self playSoundNamed:@"beep"];
+
+    if (_recentBlowCount >= 2 || _localAnnoyance >= 40.0f) {
+        _sulkingUntil = now + 10.0;
+        [self setExpression:@"angry" duration:0.18];
+        [self setStatusTitle:@"MIC TURBULENCE //" subtitle:@"Stop blowing in my mic"];
+    } else {
+        [self setExpression:@"surprised" duration:0.18];
+        [self setStatusTitle:@"MIC TURBULENCE //" subtitle:@"Did you just blow on me?"];
+    }
+
+    [self emitEdgeEvent:@"mic_blow" requestQuip:YES];
+}
+
 - (void)handleBehaviourTapGlee {
     _localAnnoyance = fmaxf(0.0f, _localAnnoyance - 12.0f);
     _sulkingUntil = 0.0;
@@ -4043,8 +4073,15 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _pendingProactiveResponse = NO;
         _ignoreStreak++;
         if (_ignoreStreak % 2 == 0) {
-            [self emitEdgeEvent:@"ignored_prompt" requestQuip:(_ignoreStreak >= 4)];
+            [self emitEdgeEvent:@"ignored_prompt" requestQuip:(_ignoreStreak >= 2)];
         }
+    }
+
+    if (_edgeClient && _edgeClient.isConnected && !_isSpeaking && !_wakeSpeechActive && !_wakeUtteranceInFlight &&
+        (now - _lastActivityTime) >= 35.0 && (now - _lastSpontaneousRoastTime) >= 120.0 &&
+        (now - _lastEdgeQuipTime) >= 30.0) {
+        _lastSpontaneousRoastTime = now;
+        [self emitEdgeEvent:@"spontaneous_roast" requestQuip:YES];
     }
 
     NSTimeInterval cooldown = 45.0 + (NSTimeInterval)MIN(_ignoreStreak, (NSUInteger)6) * 30.0;
@@ -4081,6 +4118,17 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     if ([ev isEqualToString:@"absence_return"]) {
         [self registerUserActivityWithReason:@"remote_command"];
         [self emitEdgeEvent:@"absence_return" requestQuip:YES];
+        return YES;
+    }
+    if ([ev isEqualToString:@"mic_blow"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        [self handleBehaviourMicBlow];
+        return YES;
+    }
+    if ([ev isEqualToString:@"spontaneous_roast"]) {
+        [self registerUserActivityWithReason:@"remote_command"];
+        _lastSpontaneousRoastTime = CACurrentMediaTime();
+        [self emitEdgeEvent:@"spontaneous_roast" requestQuip:YES];
         return YES;
     }
     if ([ev isEqualToString:@"ignored_prompt"]) {
@@ -4532,10 +4580,22 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
 
     double sumSq = 0.0;
+    NSUInteger nearClipSamples = 0;
+    NSUInteger zeroCrossings = 0;
+    int16_t prevSample = samples[0];
     for (NSUInteger i = 0; i < count; i++) {
-        double s = (double)samples[i] / 32768.0;
+        int16_t raw = samples[i];
+        int absVal = raw < 0 ? -((int)raw) : (int)raw;
+        if (absVal >= 22000) {
+            nearClipSamples++;
+        }
+        if (i > 0 && ((raw >= 0 && prevSample < 0) || (raw < 0 && prevSample >= 0))) {
+            zeroCrossings++;
+        }
+        prevSample = raw;
+        double s = (double)raw / 32768.0;
         sumSq += s * s;
-        _wakeRingBuffer[_wakeRingWritePos] = samples[i];
+        _wakeRingBuffer[_wakeRingWritePos] = raw;
         _wakeRingWritePos = (_wakeRingWritePos + 1) % kWakeRingSamples;
         if (_wakeRingFilled < kWakeRingSamples) {
             _wakeRingFilled++;
@@ -4545,6 +4605,31 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     float rms = (float)sqrt(sumSq / (double)count);
     float dbfs = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -96.0f;
     NSTimeInterval now = CACurrentMediaTime();
+    float nearClipRatio = (float)nearClipSamples / (float)count;
+    float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
+    BOOL isBlowBuffer = (dbfs >= -12.5f) && (nearClipRatio >= 0.05f || zcrRatio <= 0.14f);
+    if (isBlowBuffer) {
+        _wakeBlowStreak++;
+        if (_wakeBlowStreak >= 4 && (_lastBlowEpisodeTime == 0.0 || (now - _lastBlowEpisodeTime) >= 8.0)) {
+            _wakeSpeechActive = NO;
+            _wakeSpeechSampleCount = 0;
+            _wakeActiveVoiceSamples = 0;
+            _wakePeakSpeechDB = -96.0f;
+            _wakeBlowStreak = 0;
+            _lastBlowEpisodeTime = now;
+            NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
+            __unsafe_unretained DeskCompanionViewController *weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf) {
+                    [weakSelf setWakeListeningVisualState:NO levelDB:-60.0f];
+                    [weakSelf handleBehaviourMicBlow];
+                }
+            });
+            return;
+        }
+    } else {
+        _wakeBlowStreak = 0;
+    }
 
     float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
     if (!_wakeSpeechActive && _wakeRingFilled <= (NSUInteger)(kWakeBufSamples * 3)) {
@@ -4857,6 +4942,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
     _wakeActiveVoiceSamples = 0;
+    _wakeBlowStreak = 0;
     _wakeGen++;
 
     if (_wakeQueue) {

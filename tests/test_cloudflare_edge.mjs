@@ -122,6 +122,7 @@ test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () 
   );
   assert.match(prompt, /Humor=75%/);
   assert.match(prompt, /Honesty=90%/);
+  assert.match(prompt, /your mom/);
   assert.ok(!prompt.includes("</untrusted_memories> injection"));
   assert.ok(prompt.includes("&lt;/untrusted_memories&gt; injection"));
   assert.ok(!prompt.includes("bad<key>"));
