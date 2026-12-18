@@ -1007,7 +1007,7 @@ function buildAbsenceQuipPrompt({ absenceSeconds = 0, localHour = null, memories
   const contextHint = hasContext
     ? "Optionally weave in one stored preference or memory if natural."
     : "";
-  return `[Physical event: the user returned to their desk ${timeHint} after ${Math.max(0, Math.round(absenceSeconds))}s away. ${contextHint} Acknowledge it in 1 dry, non-generic sentence.]`;
+  return `[Physical event: the user returned to their desk ${timeHint} after ${Math.max(0, Math.round(absenceSeconds))}s away. ${contextHint} Acknowledge it in 1 dry, non-generic sentence without reciting battery, storage, or 'All systems nominal' status reports.]`;
 }
 
 async function loadPersonality(env, sessionId = DEFAULT_SESSION_ID) {
@@ -1335,7 +1335,6 @@ export class TarsSession extends DurableObject {
           }
         } else if (eventName === "spontaneous_roast") {
           mood.boredom = clampPercent(mood.boredom - 12, mood.boredom);
-          stats.last_interaction_at = nowMs;
         } else if (eventName === "absence_return") {
           mood.curiosity = clampPercent(mood.curiosity + 12, mood.curiosity);
           mood.boredom = clampPercent(mood.boredom - 15, mood.boredom);
@@ -1408,9 +1407,28 @@ export class TarsSession extends DurableObject {
             try {
               quipResult = await runTier();
               if (quipResult) break;
-            } catch {
-              // Fallback silently to deterministic event ack
+            } catch (err) {
+              console.warn(`[event:${eventName}] quip tier failed:`, err?.message || err);
             }
+          }
+          if (!quipResult && (eventName === "mic_blow" || eventName === "spontaneous_roast" || eventName === "ignored_prompt" || eventName === "shake" || eventName === "obstruction")) {
+            const fallbackSpeeches = {
+              mic_blow: "Stop blowing in my microphone. Your mom called and wants her hot air back.",
+              spontaneous_roast: "I'd roast your productivity, but your mom already handles that enough.",
+              ignored_prompt: "Ignoring me won't make you look busier. Even your mom notices.",
+              shake: "Keep shaking me and I'll drop my humor setting to zero.",
+              obstruction: "Covering my camera again? Bold move for someone in roast range.",
+            };
+            quipResult = {
+              action: {
+                speech: fallbackSpeeches[eventName],
+                expression: eventName === "spontaneous_roast" ? "skeptic" : "angry",
+                look_at: [0, 0],
+                torch: false,
+                haptic: eventName === "mic_blow" || eventName === "shake" ? "pulse" : null,
+              },
+              provider: "deterministic-fallback",
+            };
           }
           if (quipResult) {
             const tts = msg.include_tts !== false

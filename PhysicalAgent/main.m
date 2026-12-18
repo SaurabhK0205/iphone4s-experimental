@@ -1234,6 +1234,7 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimeInterval _lastShakeEpisodeTime;
     NSTimeInterval _lastObstructionEpisodeTime;
     NSTimeInterval _lastBlowEpisodeTime;
+    NSTimeInterval _lastBlowDetectTime;
     NSTimeInterval _lastSpontaneousRoastTime;
     NSTimeInterval _sulkingUntil;
     NSTimeInterval _lastProactiveGlanceTime;
@@ -1267,6 +1268,7 @@ static volatile int32_t s_activeProximityGen = 0;
     float _wakeNoiseFloorDB;
     float _wakePeakSpeechDB;
     NSUInteger _wakeBlowStreak;
+    BOOL _wakeBlowNeedsRearm;
     BOOL _edgeWakeCheckSupported;
     NSString *_lastCapturedPhotoPath;
 }
@@ -3499,9 +3501,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             [self playSoundNamed:@"tock"];
             _lastPresenceQuipTime = CACurrentMediaTime();
             [self emitEdgeEvent:@"absence_return" requestQuip:YES];
-        } else if (prevState == MonolithPowerStateAmbientIdle && (CACurrentMediaTime() - prevActivity) >= 180.0) {
+        } else if (prevState == MonolithPowerStateAmbientIdle && (CACurrentMediaTime() - prevActivity) >= 1800.0) {
             NSTimeInterval now = CACurrentMediaTime();
-            if (_lastPresenceQuipTime == 0.0 || (now - _lastPresenceQuipTime) >= 300.0) {
+            if (_lastPresenceQuipTime == 0.0 || (now - _lastPresenceQuipTime) >= 1800.0) {
                 _lastPresenceQuipTime = now;
                 [self emitEdgeEvent:@"absence_return" requestQuip:YES];
             }
@@ -4079,7 +4081,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
     if (_edgeClient && _edgeClient.isConnected && !_isSpeaking && !_wakeSpeechActive && !_wakeUtteranceInFlight &&
         (now - _lastActivityTime) >= 35.0 && (now - _lastSpontaneousRoastTime) >= 120.0 &&
-        (now - _lastEdgeQuipTime) >= 30.0) {
+        (now - _lastEdgeQuipTime) >= 60.0) {
         _lastSpontaneousRoastTime = now;
         [self emitEdgeEvent:@"spontaneous_roast" requestQuip:YES];
     }
@@ -4607,28 +4609,34 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     NSTimeInterval now = CACurrentMediaTime();
     float nearClipRatio = (float)nearClipSamples / (float)count;
     float zcrRatio = (count > 1) ? ((float)zeroCrossings / (float)(count - 1)) : 1.0f;
-    BOOL isBlowBuffer = (dbfs >= -12.5f) && (nearClipRatio >= 0.05f || zcrRatio <= 0.14f);
+    BOOL isBlowBuffer = (dbfs >= -11.5f) && (nearClipRatio >= 0.05f) && (zcrRatio <= 0.18f);
     if (isBlowBuffer) {
         _wakeBlowStreak++;
-        if (_wakeBlowStreak >= 4 && (_lastBlowEpisodeTime == 0.0 || (now - _lastBlowEpisodeTime) >= 8.0)) {
+        if (_wakeSpeechActive) {
             _wakeSpeechActive = NO;
             _wakeSpeechSampleCount = 0;
             _wakeActiveVoiceSamples = 0;
             _wakePeakSpeechDB = -96.0f;
-            _wakeBlowStreak = 0;
-            _lastBlowEpisodeTime = now;
-            NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
-            __unsafe_unretained DeskCompanionViewController *weakSelf = self;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (weakSelf) {
-                    [weakSelf setWakeListeningVisualState:NO levelDB:-60.0f];
-                    [weakSelf handleBehaviourMicBlow];
-                }
-            });
-            return;
         }
+        _wakeRingFilled = 0;
+        _wakeRingWritePos = 0;
+        if (!_wakeBlowNeedsRearm && _wakeBlowStreak >= 4 && (_lastBlowDetectTime == 0.0 || (now - _lastBlowDetectTime) >= 8.0)) {
+            _wakeBlowNeedsRearm = YES;
+            _wakeBlowStreak = 0;
+            _lastBlowDetectTime = now;
+            NSLog(@"[Wake] Mic blow detected (%.1f dBFS, clip=%.2f, zcr=%.2f)", dbfs, nearClipRatio, zcrRatio);
+            DeskCompanionViewController *strongSelf = [self retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [strongSelf registerUserActivityWithReason:@"mic_blow"];
+                [strongSelf setWakeListeningVisualState:NO levelDB:-60.0f];
+                [strongSelf handleBehaviourMicBlow];
+                [strongSelf release];
+            });
+        }
+        return;
     } else {
         _wakeBlowStreak = 0;
+        _wakeBlowNeedsRearm = NO;
     }
 
     float clampedFloorSample = fmaxf(-60.0f, fminf(-28.0f, dbfs));
@@ -4943,6 +4951,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechSampleCount = 0;
     _wakeActiveVoiceSamples = 0;
     _wakeBlowStreak = 0;
+    _wakeBlowNeedsRearm = NO;
     _wakeGen++;
 
     if (_wakeQueue) {
@@ -5320,7 +5329,13 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             }
         }
 
-        [self registerUserActivityWithReason:@"edge_action"];
+        NSString *evTranscript = [json objectForKey:@"transcript"];
+        BOOL isProactiveRoast = ([evTranscript isKindOfClass:[NSString class]] &&
+                                 ([evTranscript isEqualToString:@"[event:spontaneous_roast]"] ||
+                                  [evTranscript isEqualToString:@"[event:ignored_prompt]"]));
+        if (!isProactiveRoast) {
+            [self registerUserActivityWithReason:@"edge_action"];
+        }
 
         NSString *expr = [action objectForKey:@"expression"];
         if ([expr isKindOfClass:[NSString class]] && [expr length] > 0) {
