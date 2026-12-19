@@ -142,6 +142,8 @@ const providers = [
 const resultsByIndex = new Array(chunks.length);
 const CONCURRENCY = 1;
 let nextIndex = 0;
+const consecutiveProviderFailures = new Map();
+const skipProviderUntilChunk = new Map();
 
 async function processChunkWorker(workerId) {
   if (workerId > 0) {
@@ -155,8 +157,37 @@ async function processChunkWorker(workerId) {
     }
     const chunk = chunks[index];
     const part = `${index + 1}/${chunks.length}`;
+    let activeProviders = providers.filter((p) => (skipProviderUntilChunk.get(p) || 0) <= index);
+    if (activeProviders.length === 0) {
+      skipProviderUntilChunk.clear();
+      activeProviders = providers;
+    }
     const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
-    const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
+    const result = await runOpenAICompatibleCascade({ providers: activeProviders, systemPrompt, userPrompt });
+
+    if (result.reviewBody && result.verdict) {
+      const winnerLabel = `${result.provider}`;
+      for (const p of activeProviders) {
+        const pLabel = `${p.name} (${p.model})`;
+        if (pLabel === winnerLabel || p.name === winnerLabel) {
+          consecutiveProviderFailures.set(p, 0);
+          break;
+        }
+        const fails = (consecutiveProviderFailures.get(p) || 0) + 1;
+        consecutiveProviderFailures.set(p, fails);
+        if (fails >= 2) {
+          skipProviderUntilChunk.set(p, index + 5);
+        }
+      }
+    } else {
+      for (const p of activeProviders) {
+        const fails = (consecutiveProviderFailures.get(p) || 0) + 1;
+        consecutiveProviderFailures.set(p, fails);
+        if (fails >= 2) {
+          skipProviderUntilChunk.set(p, index + 5);
+        }
+      }
+    }
 
     if (!result.reviewBody || !result.verdict) {
       resultsByIndex[index] = { ok: false, part, error: result.lastError || 'no usable review' };

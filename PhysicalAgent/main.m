@@ -1084,6 +1084,15 @@ static void EnsurePassiveProximityMode(int mode, float brightness) {
 
 static volatile int32_t s_activeProximityGen = 0;
 
+typedef enum {
+    PAConvStateIdleWakeListening = 0,
+    PAConvStateUserSpeaking = 1,
+    PAConvStateProcessing = 2,
+    PAConvStateTarsSpeaking = 3,
+    PAConvStateAwaitingUserReply = 4,
+    PAConvStateConversationTimeout = 5
+} PAConvState;
+
 @interface DeskCompanionViewController : UIViewController <UIGestureRecognizerDelegate, AVAudioRecorderDelegate, AVAudioPlayerDelegate, PAEdgeWebSocketClientDelegate> {
     // Canvas Background
     RadialGradientBackgroundView *_bgView;
@@ -1276,20 +1285,13 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimeInterval _suppressWakeUntil;
     BOOL _pendingExpectReply;
     BOOL _wakeUtteranceWasAwaitingReply;
+    pthread_mutex_t _convTimingMutex;
+    BOOL _convTimingMutexInit;
     NSString *_launchTurnPrefix;
     NSUInteger _turnCounter;
     NSTimeInterval _lastCriticalAlertTime;
     NSString *_lastCriticalAlertType;
 }
-
-typedef enum {
-    PAConvStateIdleWakeListening = 0,
-    PAConvStateUserSpeaking = 1,
-    PAConvStateProcessing = 2,
-    PAConvStateTarsSpeaking = 3,
-    PAConvStateAwaitingUserReply = 4,
-    PAConvStateConversationTimeout = 5
-} PAConvState;
 
 - (BOOL)startWakeListener;
 - (void)stopWakeListener;
@@ -1656,11 +1658,17 @@ typedef enum {
     _wakePeakSpeechDB = -96.0f;
     _edgeWakeCheckSupported = NO;
     _lastCapturedPhotoPath = nil;
+    if (!_convTimingMutexInit) {
+        pthread_mutex_init(&_convTimingMutex, NULL);
+        _convTimingMutexInit = YES;
+    }
+    pthread_mutex_lock(&_convTimingMutex);
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
     _suppressWakeUntil = 0.0;
-    _pendingExpectReply = NO;
     _wakeUtteranceWasAwaitingReply = NO;
+    pthread_mutex_unlock(&_convTimingMutex);
+    _pendingExpectReply = NO;
     _launchTurnPrefix = [[NSString stringWithFormat:@"%08x", (unsigned int)arc4random()] copy];
     _turnCounter = 0;
     _lastCriticalAlertTime = 0.0;
@@ -2421,9 +2429,11 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
         [self cleanupCurrentTTSFile];
         [self setSpeaking:NO];
         _pendingExpectReply = NO;
+        pthread_mutex_lock(&_convTimingMutex);
         _suppressWakeUntil = 0.0;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
+        pthread_mutex_unlock(&_convTimingMutex);
         if (_edgeClient && _edgeClient.isConnected) {
             [_edgeClient sendJSON:@{ @"type": @"conversation_interrupted" }];
         }
@@ -3839,16 +3849,19 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _micMeterTimer = nil;
     }
     [self setSpeaking:NO];
+    pthread_mutex_lock(&_convTimingMutex);
     _suppressWakeUntil = CACurrentMediaTime() + 0.6;
     if (flag && _pendingExpectReply) {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
+        pthread_mutex_unlock(&_convTimingMutex);
         [self setStatusTitle:@"TARS // AWAITING REPLY" subtitle:@"Listening for your reply..."];
     } else {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateIdleWakeListening;
         _awaitingReplyUntil = 0.0;
+        pthread_mutex_unlock(&_convTimingMutex);
         [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
     }
     if (_reactionTimer) {
@@ -3871,6 +3884,13 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _micMeterTimer = nil;
     }
     [self setSpeaking:NO];
+    _pendingExpectReply = NO;
+    pthread_mutex_lock(&_convTimingMutex);
+    _suppressWakeUntil = CACurrentMediaTime() + 0.6;
+    _conversationState = PAConvStateIdleWakeListening;
+    _awaitingReplyUntil = 0.0;
+    pthread_mutex_unlock(&_convTimingMutex);
+    [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
     if (_reactionTimer) {
         [_reactionTimer invalidate];
         _reactionTimer = nil;
@@ -4143,14 +4163,21 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self revertToNeutral];
     }
 
-    if (_conversationState == PAConvStateAwaitingUserReply && now > _awaitingReplyUntil) {
+    pthread_mutex_lock(&_convTimingMutex);
+    BOOL replyTimedOut = (_conversationState == PAConvStateAwaitingUserReply && now > _awaitingReplyUntil);
+    if (replyTimedOut) {
         _conversationState = PAConvStateConversationTimeout;
         _awaitingReplyUntil = 0.0;
+    }
+    pthread_mutex_unlock(&_convTimingMutex);
+    if (replyTimedOut) {
         _pendingExpectReply = NO;
         if (_edgeClient && _edgeClient.isConnected) {
             [_edgeClient sendJSON:@{ @"type": @"conversation_timeout" }];
         }
+        pthread_mutex_lock(&_convTimingMutex);
         _conversationState = PAConvStateIdleWakeListening;
+        pthread_mutex_unlock(&_convTimingMutex);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
     }
 
@@ -4166,7 +4193,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _lastSpontaneousRoastTime = now;
     }
     if (_edgeClient && _edgeClient.isConnected &&
-        _conversationState == PAConvStateIdleWakeListening &&
+        [self currentConvState] == PAConvStateIdleWakeListening &&
         !_isSpeaking && !_wakeSpeechActive && !_wakeUtteranceInFlight && !_isRecording &&
         (now - _lastActivityTime) >= 120.0 && (now - _lastSpontaneousRoastTime) >= 7200.0 &&
         (now - _lastEdgeQuipTime) >= 1800.0) {
@@ -4190,7 +4217,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 
     NSTimeInterval cooldown = 45.0 + (NSTimeInterval)MIN(_ignoreStreak, (NSUInteger)6) * 30.0;
-    if (_conversationState == PAConvStateIdleWakeListening &&
+    if ([self currentConvState] == PAConvStateIdleWakeListening &&
         (now - _lastProactiveGlanceTime) >= cooldown && (now - _lastActivityTime) >= 20.0) {
         [self triggerProactiveCuriosityGlance];
     }
@@ -4682,9 +4709,39 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     return wav;
 }
 
+- (int)currentConvState {
+    if (!_convTimingMutexInit) return _conversationState;
+    pthread_mutex_lock(&_convTimingMutex);
+    int state = _conversationState;
+    pthread_mutex_unlock(&_convTimingMutex);
+    return state;
+}
+
+- (void)resetConversationToIdleNotifyEdge:(BOOL)notifyEdge {
+    _pendingExpectReply = NO;
+    if (_convTimingMutexInit) {
+        pthread_mutex_lock(&_convTimingMutex);
+        _conversationState = PAConvStateIdleWakeListening;
+        _awaitingReplyUntil = 0.0;
+        _wakeUtteranceWasAwaitingReply = NO;
+        pthread_mutex_unlock(&_convTimingMutex);
+    } else {
+        _conversationState = PAConvStateIdleWakeListening;
+        _awaitingReplyUntil = 0.0;
+        _wakeUtteranceWasAwaitingReply = NO;
+    }
+    if (notifyEdge && _edgeClient && _edgeClient.isConnected) {
+        [_edgeClient sendJSON:@{ @"type": @"conversation_timeout" }];
+    }
+}
+
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
     if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
-    if (_isSpeaking || (_audioPlayer && [_audioPlayer isPlaying]) || CACurrentMediaTime() < _suppressWakeUntil) {
+    NSTimeInterval now = CACurrentMediaTime();
+    pthread_mutex_lock(&_convTimingMutex);
+    BOOL suppressed = (now < _suppressWakeUntil);
+    pthread_mutex_unlock(&_convTimingMutex);
+    if (_isSpeaking || (_audioPlayer && [_audioPlayer isPlaying]) || suppressed) {
         return;
     }
 
@@ -4698,7 +4755,6 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
     PAMicBlowMetrics metrics = PAMicBlowAnalyzeSamples(samples, (size_t)count);
     float dbfs = metrics.dbfs;
-    NSTimeInterval now = CACurrentMediaTime();
     PAMicBlowDecision blowDecision = PAMicBlowEvaluateBuffer(&_micBlowState, (uint32_t)_wakeGen, metrics, now);
     if (dbfs >= -16.0f) {
         NSLog(@"[Wake] High-SPL buffer: %.1f dBFS clip=%.2f zcr=%.2f streak=%u",
@@ -4710,7 +4766,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             _wakeSpeechSampleCount = 0;
             _wakeActiveVoiceSamples = 0;
             _wakePeakSpeechDB = -96.0f;
+            pthread_mutex_lock(&_convTimingMutex);
             _conversationState = (now <= _awaitingReplyUntil) ? PAConvStateAwaitingUserReply : PAConvStateIdleWakeListening;
+            _wakeUtteranceWasAwaitingReply = NO;
+            pthread_mutex_unlock(&_convTimingMutex);
         }
         _wakeRingFilled = 0;
         _wakeRingWritePos = 0;
@@ -4744,8 +4803,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if (!_wakeSpeechActive) {
         if (dbfs >= onsetDB) {
             _wakeSpeechActive = YES;
+            pthread_mutex_lock(&_convTimingMutex);
             _wakeUtteranceWasAwaitingReply = (_conversationState == PAConvStateAwaitingUserReply && now <= _awaitingReplyUntil);
             _conversationState = PAConvStateUserSpeaking;
+            pthread_mutex_unlock(&_convTimingMutex);
             _wakeLastVoiceTime = now;
             _wakePeakSpeechDB = dbfs;
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
@@ -4785,10 +4846,12 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
         if (activeVoiceSamples < kWakeMinVoicedSamples) {
             NSLog(@"[Wake] Dropped short transient (%lu voiced samples)", (unsigned long)activeVoiceSamples);
+            pthread_mutex_lock(&_convTimingMutex);
             _conversationState = (_wakeUtteranceWasAwaitingReply && now <= _awaitingReplyUntil)
                 ? PAConvStateAwaitingUserReply
                 : PAConvStateIdleWakeListening;
             _wakeUtteranceWasAwaitingReply = NO;
+            pthread_mutex_unlock(&_convTimingMutex);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setWakeListeningVisualState:NO levelDB:-60.0f];
             });
@@ -4891,9 +4954,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeResponseTimer = nil;
     NSLog(@"[Wake] Response timeout; resetting listener");
     [self clearWakeInFlight];
-    _conversationState = PAConvStateIdleWakeListening;
-    _awaitingReplyUntil = 0.0;
-    _pendingExpectReply = NO;
+    [self resetConversationToIdleNotifyEdge:YES];
     [self setWakeListeningVisualState:NO levelDB:-60.0f];
     [self scheduleWakeListenerRestart:0.4];
 }
@@ -4901,15 +4962,18 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 - (void)handleCapturedWakeWAVData:(NSData *)wavData generation:(NSUInteger)gen {
     if (gen != _wakeGen || !_wakeListenEnabled || !_edgeClient || !_edgeClient.isConnected || _isRecording || !_edgeWakeCheckSupported) {
         [self clearWakeInFlight];
+        [self resetConversationToIdleNotifyEdge:NO];
         return;
     }
 
     [self stopWakeListener];
 
     _wakeUtteranceInFlight = YES;
-    BOOL wasAwaitingReply = (_wakeUtteranceWasAwaitingReply && CACurrentMediaTime() <= _awaitingReplyUntil);
+    pthread_mutex_lock(&_convTimingMutex);
+    BOOL wasAwaitingReply = _wakeUtteranceWasAwaitingReply;
     _wakeUtteranceWasAwaitingReply = NO;
     _conversationState = PAConvStateProcessing;
+    pthread_mutex_unlock(&_convTimingMutex);
     NSUInteger sendWakeGen = _wakeGen;
     NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                         (_launchTurnPrefix ? _launchTurnPrefix : @"0"),
@@ -4930,6 +4994,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             dispatch_async(dispatch_get_main_queue(), ^{
                 [targetClient release];
                 [self clearWakeInFlight];
+                [self resetConversationToIdleNotifyEdge:wasAwaitingReply];
                 [self scheduleWakeListenerRestart:0.4];
             });
             return;
@@ -4962,6 +5027,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                                                                           repeats:NO];
             } else {
                 [self clearWakeInFlight];
+                [self resetConversationToIdleNotifyEdge:wasAwaitingReply];
                 [self scheduleWakeListenerRestart:0.5];
             }
             [targetClient release];
@@ -5229,6 +5295,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Photo encoding failed"];
                     [blockSelf playSoundNamed:@"tink"];
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                    [blockSelf resetConversationToIdleNotifyEdge:YES];
                     [blockSelf scheduleWakeListenerRestart:0.8];
                 } else {
                     BOOL sent = NO;
@@ -5239,6 +5306,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Vision inspection send failed"];
                         [blockSelf playSoundNamed:@"tink"];
                         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                        [blockSelf resetConversationToIdleNotifyEdge:NO];
                         [blockSelf scheduleWakeListenerRestart:0.8];
                     } else {
                         if (blockSelf->_wakeResponseTimer) {
@@ -5279,6 +5347,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             [blockSelf playSoundNamed:@"tink"];
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
             if (inspect) {
+                [blockSelf resetConversationToIdleNotifyEdge:YES];
                 [blockSelf scheduleWakeListenerRestart:0.8];
             }
             [targetClient release];
@@ -5301,6 +5370,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     [blockSelf playSoundNamed:@"tink"];
                     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
                     if (inspect) {
+                        [blockSelf resetConversationToIdleNotifyEdge:YES];
                         [blockSelf scheduleWakeListenerRestart:0.8];
                     }
                     [targetClient release];
@@ -5316,11 +5386,16 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     @"front": (savedFront ? savedFront : frontPath)
                 };
                 [firstPathCopy release];
-                if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
-                    [blockSelf dispatchCapturedImagesForInspection:paths
-                                                originalTranscript:transcriptCopy
-                                                        sessionGen:targetGen
-                                                        edgeClient:targetClient];
+                if (inspect) {
+                    if (targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
+                        [blockSelf dispatchCapturedImagesForInspection:paths
+                                                    originalTranscript:transcriptCopy
+                                                            sessionGen:targetGen
+                                                            edgeClient:targetClient];
+                    } else {
+                        [blockSelf resetConversationToIdleNotifyEdge:NO];
+                        [blockSelf scheduleWakeListenerRestart:0.8];
+                    }
                 }
                 [targetClient release];
                 [firstCopy release];
@@ -5330,12 +5405,17 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             return;
         }
 
-        if (inspect && targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
-            NSDictionary *paths = @{ firstCopy: (savedFirst ? savedFirst : imgPath) };
-            [blockSelf dispatchCapturedImagesForInspection:paths
-                                        originalTranscript:transcriptCopy
-                                                sessionGen:targetGen
-                                                edgeClient:targetClient];
+        if (inspect) {
+            if (targetGen == blockSelf->_edgeSessionGen && targetClient == blockSelf->_edgeClient && targetClient.isConnected) {
+                NSDictionary *paths = @{ firstCopy: (savedFirst ? savedFirst : imgPath) };
+                [blockSelf dispatchCapturedImagesForInspection:paths
+                                            originalTranscript:transcriptCopy
+                                                    sessionGen:targetGen
+                                                    edgeClient:targetClient];
+            } else {
+                [blockSelf resetConversationToIdleNotifyEdge:NO];
+                [blockSelf scheduleWakeListenerRestart:0.8];
+            }
         }
         [targetClient release];
         [firstCopy release];
@@ -5373,6 +5453,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         [msgType isEqualToString:@"identity_state"] ||
         [msgType isEqualToString:@"personality_updated"]) {
         if ([msgType isEqualToString:@"welcome"]) {
+            [self resetConversationToIdleNotifyEdge:YES];
             _edgeWakeCheckSupported = [[json objectForKey:@"wake_check_supported"] boolValue];
             if (_edgeWakeCheckSupported) {
                 [self scheduleWakeListenerRestart:0.5];
@@ -5390,15 +5471,14 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"duplicate_turn_ignored"]) {
         [self clearWakeInFlight];
-        _conversationState = PAConvStateIdleWakeListening;
+        [self resetConversationToIdleNotifyEdge:NO];
         [self scheduleWakeListenerRestart:0.25];
         return;
     }
 
     if ([msgType isEqualToString:@"wake_ignored"]) {
         [self clearWakeInFlight];
-        _conversationState = PAConvStateIdleWakeListening;
-        _awaitingReplyUntil = 0.0;
+        [self resetConversationToIdleNotifyEdge:NO];
         id sttMsObj = [json objectForKey:@"stt_ms"];
         NSString *ignoredTranscript = [json objectForKey:@"transcript"];
         NSUInteger ignoredLen = [ignoredTranscript isKindOfClass:[NSString class]] ? [ignoredTranscript length] : 0;
@@ -5417,9 +5497,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"error"]) {
         [self clearWakeInFlight];
-        _conversationState = PAConvStateIdleWakeListening;
-        _awaitingReplyUntil = 0.0;
-        _pendingExpectReply = NO;
+        [self resetConversationToIdleNotifyEdge:YES];
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
@@ -5451,8 +5529,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         NSString *speech = [action objectForKey:@"speech"];
         id expectReplyObj = [json objectForKey:@"expect_reply"];
         if (!expectReplyObj) expectReplyObj = [action objectForKey:@"expect_reply"];
-        _pendingExpectReply = ([expectReplyObj isKindOfClass:[NSNumber class]] && [expectReplyObj boolValue]);
+        BOOL expectReply = ([expectReplyObj isKindOfClass:[NSNumber class]] && [expectReplyObj boolValue]);
+        _pendingExpectReply = NO;
+        pthread_mutex_lock(&_convTimingMutex);
         _conversationState = PAConvStateTarsSpeaking;
+        pthread_mutex_unlock(&_convTimingMutex);
         if ([speech isKindOfClass:[NSString class]]) {
             [_edgeLastSpeech release];
             _edgeLastSpeech = [speech copy];
@@ -5534,6 +5615,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         return;
                     }
                     if (wrote && [self playAudioFilePath:ttsPath]) {
+                        self->_pendingExpectReply = expectReply;
                         return;
                     }
                     [[NSFileManager defaultManager] removeItemAtPath:ttsPath error:nil];
@@ -5543,15 +5625,17 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         if (fallbackSeq != self->_edgeTtsSeq) return;
                         [self setSpeaking:NO];
+                        self->_pendingExpectReply = NO;
+                        pthread_mutex_lock(&self->_convTimingMutex);
                         self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
-                        if (self->_pendingExpectReply) {
-                            self->_pendingExpectReply = NO;
+                        if (expectReply) {
                             self->_conversationState = PAConvStateAwaitingUserReply;
                             self->_awaitingReplyUntil = CACurrentMediaTime() + 25.0;
                         } else {
                             self->_conversationState = PAConvStateIdleWakeListening;
                             self->_awaitingReplyUntil = 0.0;
                         }
+                        pthread_mutex_unlock(&self->_convTimingMutex);
                         [self scheduleWakeListenerRestart:0.5];
                     });
                 });
@@ -5564,17 +5648,24 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (fallbackSeq != self->_edgeTtsSeq) return;
                 [self setSpeaking:NO];
+                self->_pendingExpectReply = NO;
+                pthread_mutex_lock(&self->_convTimingMutex);
                 self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
-                if (self->_pendingExpectReply) {
-                    self->_pendingExpectReply = NO;
+                if (expectReply) {
                     self->_conversationState = PAConvStateAwaitingUserReply;
                     self->_awaitingReplyUntil = CACurrentMediaTime() + 25.0;
                 } else {
                     self->_conversationState = PAConvStateIdleWakeListening;
                     self->_awaitingReplyUntil = 0.0;
                 }
+                pthread_mutex_unlock(&self->_convTimingMutex);
                 [self scheduleWakeListenerRestart:0.5];
             });
+        } else {
+            // Camera inspection follow-up will issue its own turn and spoken action.
+            pthread_mutex_lock(&_convTimingMutex);
+            _conversationState = PAConvStateProcessing;
+            pthread_mutex_unlock(&_convTimingMutex);
         }
     }
 }
@@ -5645,7 +5736,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         @"bks_prox_near": @(_lastProximityNear),
         @"bks_prox_mode": @(_proximityMode),
         @"free_memory_mb": @(freeMemMB),
-        @"conversation_state": @(_conversationState),
+        @"conversation_state": @([self currentConvState]),
         @"expression": (_currentExpression ? _currentExpression : @"neutral"),
         @"zen_mode": @(_zenMode),
         @"reduced_motion": @(_reducedMotion),
@@ -5717,6 +5808,10 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     _proximityEpisodeGen++;
     [self stopProximityMonitor];
     [self stopWakeListener];
+    if (_convTimingMutexInit) {
+        pthread_mutex_destroy(&_convTimingMutex);
+        _convTimingMutexInit = NO;
+    }
     [super viewDidUnload];
 }
 
@@ -5729,6 +5824,10 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     _observersAdded = NO;
     [self stopProximityMonitor];
     [self stopWakeListener];
+    if (_convTimingMutexInit) {
+        pthread_mutex_destroy(&_convTimingMutex);
+        _convTimingMutexInit = NO;
+    }
     if (_wakeResponseTimer) {
         [_wakeResponseTimer invalidate];
         _wakeResponseTimer = nil;

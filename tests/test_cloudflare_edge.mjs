@@ -568,10 +568,15 @@ test("matchesTarsWakePhrase rejects passing mentions and accepts direct addresse
   assert.equal(edge.matchesTarsWakePhrase(""), false);
   assert.equal(edge.matchesTarsWakePhrase("just some background TV audio"), false);
   assert.equal(edge.matchesTarsWakePhrase("I watched Interstellar and TARS was cool"), false);
+  assert.equal(edge.matchesTarsWakePhrase("I watched Interstellar and my favorite character was TARS."), false);
+  assert.equal(edge.matchesTarsWakePhrase("TARS is a cool robot"), false);
   assert.equal(edge.matchesTarsWakePhrase("haters gonna hate"), false);
   assert.equal(edge.matchesTarsWakePhrase("Hey TARS, what time is it?"), true);
   assert.equal(edge.matchesTarsWakePhrase("TARS, status report"), true);
+  assert.equal(edge.matchesTarsWakePhrase("TARS status report"), true);
+  assert.equal(edge.matchesTarsWakePhrase("Can you, TARS, turn on the light"), true);
   assert.equal(edge.matchesTarsWakePhrase("Okay TARS"), true);
+  assert.equal(edge.matchesTarsWakePhrase("Thanks, TARS!"), true);
 });
 
 test("Male-only TTS fallback never calls female Google Translate TTS", async () => {
@@ -696,4 +701,91 @@ test("TarsSession separates ignored_prompt state cooldown from explicit quip coo
   // Second explicit quip within 60s IS throttled
   await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "ignored_prompt", request_quip: true, include_tts: false }));
   assert.equal(ws.sent[2].type, "event_throttled");
+});
+
+test("TarsSession allows retrying a failed turn_id", async () => {
+  const originalFetch = globalThis.fetch;
+  let shouldFail = true;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      if (shouldFail) {
+        return new Response("upstream error", { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Recovered.", expression: "neutral" }) } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, makeWS } = createMockDOContext("session-retry-turn");
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "retry-t1",
+      text: "Hey TARS, test retry",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[0].type, "error");
+
+    shouldFail = false;
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "retry-t1",
+      text: "Hey TARS, test retry",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[1].type, "action");
+    assert.equal(ws.sent[1].action.speech, "Recovered.");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession event quip expecting reply preserves recent_turn_ids and appends history", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Why did you blow on my mic?", expression: "angry", expect_reply: true }) } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-event-reply");
+    store.set("conversation_state", {
+      state: edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+      awaiting_reply_until: 0,
+      updated_at: Date.now(),
+      last_turn_id: "prev-1",
+      recent_turn_ids: ["prev-1"],
+    });
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "event",
+      event: "mic_blow",
+      request_quip: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[0].type, "action");
+    assert.equal(ws.sent[0].expect_reply, true);
+
+    const conv = store.get("conversation_state");
+    assert.equal(conv.state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    assert.deepEqual(conv.recent_turn_ids, ["prev-1"]);
+    const hist = store.get("history");
+    assert.equal(hist[hist.length - 1].role, "assistant");
+    assert.equal(hist[hist.length - 1].content, "Why did you blow on my mic?");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

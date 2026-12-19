@@ -42,7 +42,11 @@ ssh-keygen -lf /tmp/iphone_host_keys.pub
 #    (replace VERIFIED_KEY_B64 with the exact verified base64 public key from the device):
 KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
 KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
-grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub > "$KNOWN_HOSTS_FILE"
+mkdir -p "$(dirname "$KNOWN_HOSTS_FILE")"
+touch "$KNOWN_HOSTS_FILE"
+ssh-keygen -R "[127.0.0.1]:2222" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+ssh-keygen -R "192.168.0.158" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub >> "$KNOWN_HOSTS_FILE"
 chmod 600 "$KNOWN_HOSTS_FILE"
 rm -f /tmp/iphone_host_keys.pub
 ```
@@ -142,5 +146,5 @@ SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
 KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
 scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
 scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
-ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
+ssh -i "$SSH_KEY" -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" root@127.0.0.1 "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
 ```

@@ -918,8 +918,11 @@ class TestTarsCloudBrain(unittest.TestCase):
             companion = DeskCompanion(known_hosts=kh)
             target = os.path.join(tmpdir, "capture.wav")
 
+            created_parts = []
+
             def fake_run(*args, **_kwargs):
                 dest = args[0][-1]
+                created_parts.append(dest)
                 if not os.path.exists(dest):
                     with open(dest, "wb") as handle:
                         handle.write(b"partial")
@@ -928,6 +931,10 @@ class TestTarsCloudBrain(unittest.TestCase):
             with patch("desk_companion.subprocess.run", side_effect=fake_run):
                 result = companion._download_file("/tmp/companion_capture.wav", target, retries=2)
             self.assertEqual(result["error"], "scp_failed")
+            self.assertFalse(os.path.exists(target))
+            self.assertTrue(len(created_parts) > 0)
+            for part_path in created_parts:
+                self.assertFalse(os.path.exists(part_path))
             self.assertFalse(os.path.exists(target))
 
             with open(target, "wb") as handle:
