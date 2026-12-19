@@ -31,7 +31,7 @@ if (!GITHUB_TOKEN || !PR_NUMBER || !REPO) {
   process.exit(1);
 }
 
-const MAX_DIFF_CHARS = 28000;
+const MAX_DIFF_CHARS = 14000;
 let chunks = [];
 try {
   chunks = await fetchPrDiffChunks({ repo: REPO, prNumber: PR_NUMBER, baseRef: BASE_REF, githubToken: GITHUB_TOKEN, maxDiffChars: MAX_DIFF_CHARS });
@@ -81,14 +81,49 @@ Followed by:
 - [x or ] Hardware & Concurrency Safety`;
 
 const providers = [
+  ...(NVIDIA_API_KEY ? [
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3-ultra-550b-a55b',
+      idleTimeoutMs: 45000,
+      overallTimeoutMs: 180000,
+    },
+  ] : []),
+  ...(OPENROUTER_API_KEY ? [
+    {
+      name: 'OpenRouter Free',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+      idleTimeoutMs: 45000,
+      overallTimeoutMs: 180000,
+      extraHeaders: {
+        'HTTP-Referer': `https://github.com/${REPO}`,
+        'X-Title': 'PhysicalAgent-PR-Reviewer',
+      },
+    },
+  ] : []),
+  ...(NVIDIA_API_KEY ? [
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      maxTokens: 16384,
+      idleTimeoutMs: 30000,
+      overallTimeoutMs: 120000,
+    },
+  ] : []),
   ...(GROQ_API_KEY ? [
     {
       name: 'Groq',
       url: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey: GROQ_API_KEY,
       model: 'openai/gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
+      idleTimeoutMs: 20000,
+      overallTimeoutMs: 60000,
       extraHeaders: { 'User-Agent': 'PhysicalAgent-CI/1.0' },
     },
   ] : []),
@@ -98,51 +133,14 @@ const providers = [
       url: 'https://api.sambanova.ai/v1/chat/completions',
       apiKey: SAMBANOVA_API_KEY,
       model: 'gpt-oss-120b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-    },
-  ] : []),
-  ...(NVIDIA_API_KEY ? [
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'nvidia/nemotron-3-ultra-550b-a55b',
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-      maxTokens: 16384,
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-    },
-  ] : []),
-  ...(OPENROUTER_API_KEY ? [
-    {
-      name: 'OpenRouter Free Pool',
-      url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: OPENROUTER_API_KEY,
-      models: [
-        'nvidia/nemotron-3-ultra-550b-a55b:free',
-        'particle-ai/particle-1:free',
-        'baidu/ernie-5.5-flash-preview:free',
-      ],
-      idleTimeoutMs: 15000,
-      overallTimeoutMs: 45000,
-      extraHeaders: {
-        'HTTP-Referer': `https://github.com/${REPO}`,
-        'X-Title': 'PhysicalAgent-PR-Reviewer',
-      },
+      idleTimeoutMs: 20000,
+      overallTimeoutMs: 60000,
     },
   ] : []),
 ];
 
 const resultsByIndex = new Array(chunks.length);
-const CONCURRENCY = Math.min(2, chunks.length);
+const CONCURRENCY = 1;
 let nextIndex = 0;
 
 async function processChunkWorker(workerId) {
@@ -152,6 +150,9 @@ async function processChunkWorker(workerId) {
   while (true) {
     const index = nextIndex++;
     if (index >= chunks.length) return;
+    if (index > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
     const chunk = chunks[index];
     const part = `${index + 1}/${chunks.length}`;
     const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
