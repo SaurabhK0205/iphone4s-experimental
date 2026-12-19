@@ -1659,15 +1659,16 @@ typedef enum {
     _edgeWakeCheckSupported = NO;
     _lastCapturedPhotoPath = nil;
     if (!_convTimingMutexInit) {
-        pthread_mutex_init(&_convTimingMutex, NULL);
-        _convTimingMutexInit = YES;
+        if (pthread_mutex_init(&_convTimingMutex, NULL) == 0) {
+            _convTimingMutexInit = YES;
+        }
     }
-    pthread_mutex_lock(&_convTimingMutex);
+    if (_convTimingMutexInit) pthread_mutex_lock(&_convTimingMutex);
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
     _suppressWakeUntil = 0.0;
     _wakeUtteranceWasAwaitingReply = NO;
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (_convTimingMutexInit) pthread_mutex_unlock(&_convTimingMutex);
     _pendingExpectReply = NO;
     _launchTurnPrefix = [[NSString stringWithFormat:@"%08x", (unsigned int)arc4random()] copy];
     _turnCounter = 0;
