@@ -33,7 +33,9 @@ test("buildStackSpecificGuidance routes by Objective-C, Workers JS, and test ext
 
 test("extractVerdict enforces single unambiguous verdict", () => {
   assert.deepEqual(extractVerdict("**Verdict**: APPROVE"), { verdict: "APPROVE", reason: null });
+  assert.deepEqual(extractVerdict("**Verdict**: APPROVE (FOR THIS CHUNK; FINAL VERDICT REQUIRES ALL 11 CHUNKS)"), { verdict: "APPROVE", reason: null });
   assert.deepEqual(extractVerdict("**Verdict**: REQUEST_CHANGES"), { verdict: "REQUEST_CHANGES", reason: null });
+  assert.equal(extractVerdict("**Verdict**: APPROVE (or REQUEST_CHANGES)").verdict, null);
   assert.equal(extractVerdict("No verdict here").verdict, null);
   assert.equal(extractVerdict("**Verdict**: APPROVE\n**Verdict**: REQUEST_CHANGES").verdict, null);
 });

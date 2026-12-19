@@ -452,7 +452,10 @@ static void testCommandValidator(void) {
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"expression", @"name": @"sad_down"}, &err, &details) isEqualToString:@"expression"], "expression sad_down valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"expression", @"name": @"glance_left"}, &err, &details) isEqualToString:@"expression"], "expression glance_left valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"orientation"}, &err, &details) isEqualToString:@"orientation"], "orientation omitted valid");
-    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"procedural_eye_params", @"left": @[@1.0, @0.5]}, &err, &details) isEqualToString:@"procedural_eye_params"], "single-eye update valid");
+    NSMutableArray *eye25 = [NSMutableArray arrayWithCapacity:25];
+    for (int i = 0; i < 25; i++) [eye25 addObject:@(0.5)];
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"procedural_eye_params", @"left": eye25}, &err, &details) isEqualToString:@"procedural_eye_params"], "single-eye 25-element update valid");
+    ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"procedural_eye_params", @"left": @[@1.0, @0.5]}, &err, &details) == nil, "short eye array (<25) rejected");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"edge_voice_turn", @"duration": @0}, &err, &details) isEqualToString:@"edge_voice_turn"], "edge_voice_turn duration=0 VAD valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"sound", @"name": @"tink"}, &err, &details) isEqualToString:@"sound"], "sound valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"snapshot", @"camera": @"front"}, &err, &details) isEqualToString:@"snapshot"], "snapshot valid");

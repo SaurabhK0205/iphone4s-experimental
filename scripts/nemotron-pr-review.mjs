@@ -88,7 +88,7 @@ const providers = [
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
       idleTimeoutMs: 45000,
-      overallTimeoutMs: 180000,
+      overallTimeoutMs: 300000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
@@ -98,7 +98,7 @@ const providers = [
       apiKey: OPENROUTER_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
       idleTimeoutMs: 45000,
-      overallTimeoutMs: 180000,
+      overallTimeoutMs: 300000,
       extraHeaders: {
         'HTTP-Referer': `https://github.com/${REPO}`,
         'X-Title': 'PhysicalAgent-PR-Reviewer',
@@ -113,7 +113,7 @@ const providers = [
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
       maxTokens: 16384,
       idleTimeoutMs: 30000,
-      overallTimeoutMs: 120000,
+      overallTimeoutMs: 180000,
     },
   ] : []),
   ...(GROQ_API_KEY ? [
@@ -142,6 +142,8 @@ const providers = [
 const resultsByIndex = new Array(chunks.length);
 const CONCURRENCY = 1;
 let nextIndex = 0;
+const consecutiveProviderFailures = new Map();
+const skipProviderUntilChunk = new Map();
 
 async function processChunkWorker(workerId) {
   if (workerId > 0) {
@@ -155,8 +157,25 @@ async function processChunkWorker(workerId) {
     }
     const chunk = chunks[index];
     const part = `${index + 1}/${chunks.length}`;
+    let activeProviders = providers.filter((p) => (skipProviderUntilChunk.get(p) || 0) <= index);
+    if (activeProviders.length === 0) {
+      skipProviderUntilChunk.clear();
+      consecutiveProviderFailures.clear();
+      activeProviders = providers;
+    }
     const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
-    const result = await runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt });
+    const result = await runOpenAICompatibleCascade({ providers: activeProviders, systemPrompt, userPrompt });
+
+    for (const failed of (result.failedProviders || [])) {
+      const fails = (consecutiveProviderFailures.get(failed) || 0) + 1;
+      consecutiveProviderFailures.set(failed, fails);
+      if (fails >= 2) {
+        skipProviderUntilChunk.set(failed, index + 5);
+      }
+    }
+    if (result.winnerProvider) {
+      consecutiveProviderFailures.set(result.winnerProvider, 0);
+    }
 
     if (!result.reviewBody || !result.verdict) {
       resultsByIndex[index] = { ok: false, part, error: result.lastError || 'no usable review' };

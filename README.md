@@ -40,8 +40,14 @@ ssh-keygen -lf /tmp/iphone_host_keys.pub
 #      ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
 # 4. Install ONLY the specific endpoint lines whose fingerprint matched the device key
 #    (replace VERIFIED_KEY_B64 with the exact verified base64 public key from the device):
-grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub > ~/.ssh/iphone_known_hosts
-chmod 600 ~/.ssh/iphone_known_hosts
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
+mkdir -p "$(dirname "$KNOWN_HOSTS_FILE")"
+touch "$KNOWN_HOSTS_FILE"
+ssh-keygen -R "[127.0.0.1]:2222" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+ssh-keygen -R "192.168.0.158" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub >> "$KNOWN_HOSTS_FILE"
+chmod 600 "$KNOWN_HOSTS_FILE"
 rm -f /tmp/iphone_host_keys.pub
 ```
 
@@ -116,8 +122,12 @@ Provision the device Edge credential at `/var/mobile/Library/Preferences/com.phy
 ### Appliance Auto-Launch on Boot (Optional)
 Ensure the USB SSH forwarder (`iproxy 2222 22`, or `./start_companion.sh`) is running first, then stage and atomically install the `LaunchDaemon`:
 ```bash
-scp -i ~/.ssh/id_rsa_iphone -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/iphone_known_hosts deploy/com.antigravity.physicalagent.autolaunch.plist root@127.0.0.1:/tmp/com.antigravity.physicalagent.autolaunch.plist.tmp
-ssh -i ~/.ssh/id_rsa_iphone -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/iphone_known_hosts root@127.0.0.1 "chmod 644 /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && chown root:wheel /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && mv /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp /Library/LaunchDaemons/com.antigravity.physicalagent.autolaunch.plist"
+SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
+SSH_KEY="${SSH_KEY/#\~\//$HOME/}"
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" deploy/com.antigravity.physicalagent.autolaunch.plist root@127.0.0.1:/tmp/com.antigravity.physicalagent.autolaunch.plist.tmp
+ssh -i "$SSH_KEY" -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" root@127.0.0.1 "chmod 644 /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && chown root:wheel /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && mv /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp /Library/LaunchDaemons/com.antigravity.physicalagent.autolaunch.plist"
 ```
 
 ### Build & Deploy Command
@@ -134,7 +144,11 @@ clang -target armv7-apple-ios6.0 \
   -o PhysicalAgent/PhysicalAgent_raw
 
 python3 tools/fix_macho_ios6.py PhysicalAgent/PhysicalAgent_raw PhysicalAgent/PhysicalAgent
-scp -i ~/.ssh/id_rsa_iphone -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/iphone_known_hosts PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
-scp -i ~/.ssh/id_rsa_iphone -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/iphone_known_hosts PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
-ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/iphone_known_hosts iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
+SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
+SSH_KEY="${SSH_KEY/#\~\//$HOME/}"
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
+ssh -i "$SSH_KEY" -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" root@127.0.0.1 "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
 ```
