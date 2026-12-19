@@ -81,6 +81,41 @@ Followed by:
 - [x or ] Hardware & Concurrency Safety`;
 
 const providers = [
+  ...(NVIDIA_API_KEY ? [
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3-ultra-550b-a55b',
+      idleTimeoutMs: 45000,
+      overallTimeoutMs: 180000,
+    },
+  ] : []),
+  ...(OPENROUTER_API_KEY ? [
+    {
+      name: 'OpenRouter Free',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: OPENROUTER_API_KEY,
+      model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+      idleTimeoutMs: 45000,
+      overallTimeoutMs: 180000,
+      extraHeaders: {
+        'HTTP-Referer': `https://github.com/${REPO}`,
+        'X-Title': 'PhysicalAgent-PR-Reviewer',
+      },
+    },
+  ] : []),
+  ...(NVIDIA_API_KEY ? [
+    {
+      name: 'NVIDIA NIM',
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: NVIDIA_API_KEY,
+      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      maxTokens: 16384,
+      idleTimeoutMs: 30000,
+      overallTimeoutMs: 120000,
+    },
+  ] : []),
   ...(GROQ_API_KEY ? [
     {
       name: 'Groq',
@@ -100,43 +135,6 @@ const providers = [
       model: 'gpt-oss-120b',
       idleTimeoutMs: 20000,
       overallTimeoutMs: 60000,
-    },
-  ] : []),
-  ...(NVIDIA_API_KEY ? [
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'nvidia/nemotron-3-ultra-550b-a55b',
-      idleTimeoutMs: 30000,
-      overallTimeoutMs: 120000,
-    },
-    {
-      name: 'NVIDIA NIM',
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: NVIDIA_API_KEY,
-      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-      maxTokens: 16384,
-      idleTimeoutMs: 30000,
-      overallTimeoutMs: 120000,
-    },
-  ] : []),
-  ...(OPENROUTER_API_KEY ? [
-    {
-      name: 'OpenRouter Free Pool',
-      url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: OPENROUTER_API_KEY,
-      models: [
-        'nvidia/nemotron-3-ultra-550b-a55b:free',
-        'particle-ai/particle-1:free',
-        'baidu/ernie-5.5-flash-preview:free',
-      ],
-      idleTimeoutMs: 30000,
-      overallTimeoutMs: 120000,
-      extraHeaders: {
-        'HTTP-Referer': `https://github.com/${REPO}`,
-        'X-Title': 'PhysicalAgent-PR-Reviewer',
-      },
     },
   ] : []),
 ];
