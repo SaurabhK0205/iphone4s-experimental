@@ -166,29 +166,15 @@ async function processChunkWorker(workerId) {
     const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });
     const result = await runOpenAICompatibleCascade({ providers: activeProviders, systemPrompt, userPrompt });
 
-    if (result.reviewBody && result.verdict) {
-      for (const p of activeProviders) {
-        const isWinner = result.providerModel
-          ? p.model === result.providerModel
-          : p.name === result.provider;
-        if (isWinner) {
-          consecutiveProviderFailures.set(p, 0);
-          break;
-        }
-        const fails = (consecutiveProviderFailures.get(p) || 0) + 1;
-        consecutiveProviderFailures.set(p, fails);
-        if (fails >= 2) {
-          skipProviderUntilChunk.set(p, index + 5);
-        }
+    for (const failed of (result.failedProviders || [])) {
+      const fails = (consecutiveProviderFailures.get(failed) || 0) + 1;
+      consecutiveProviderFailures.set(failed, fails);
+      if (fails >= 2) {
+        skipProviderUntilChunk.set(failed, index + 5);
       }
-    } else {
-      for (const p of activeProviders) {
-        const fails = (consecutiveProviderFailures.get(p) || 0) + 1;
-        consecutiveProviderFailures.set(p, fails);
-        if (fails >= 2) {
-          skipProviderUntilChunk.set(p, index + 5);
-        }
-      }
+    }
+    if (result.winnerProvider) {
+      consecutiveProviderFailures.set(result.winnerProvider, 0);
     }
 
     if (!result.reviewBody || !result.verdict) {

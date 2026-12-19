@@ -569,8 +569,6 @@ async function synthesizeWithGoogleTranslateTTS(text) {
     return { audio_b64: b64, format: "mp3", provider: "gtts-fallback" };
   } catch {
     return null;
-  } finally {
-    if (timerId !== null) clearTimeout(timerId);
   }
 }
 
@@ -1369,6 +1367,7 @@ export class TarsSession extends DurableObject {
       let stateThrottled = false;
       let quipThrottled = false;
       let reservedQuipCooldown = false;
+      let reservationTs = 0;
       const deltas = {};
 
       await this.ctx.blockConcurrencyWhile(async () => {
@@ -1389,7 +1388,8 @@ export class TarsSession extends DurableObject {
         if (stateThrottled) {
           updatedPersonality = personality;
           if (isQuipRequest && !quipThrottled && quipCooldownMs > 0 && (this._pendingTurns || 0) === 0) {
-            quipCooldowns[eventName] = nowMs;
+            reservationTs = Math.max(Date.now(), lastQuipAt + 1);
+            quipCooldowns[eventName] = reservationTs;
             reservedQuipCooldown = true;
             await this.ctx.storage.put("event_quip_cooldowns", quipCooldowns);
           }
@@ -1456,7 +1456,8 @@ export class TarsSession extends DurableObject {
           stateCooldowns[eventName] = nowMs;
         }
         if (isQuipRequest && !quipThrottled && quipCooldownMs > 0 && (this._pendingTurns || 0) === 0) {
-          quipCooldowns[eventName] = nowMs;
+          reservationTs = Math.max(Date.now(), (quipCooldowns[eventName] || 0) + 1);
+          quipCooldowns[eventName] = reservationTs;
           reservedQuipCooldown = true;
         }
         const puts = [
@@ -1492,7 +1493,7 @@ export class TarsSession extends DurableObject {
         try {
           await this.ctx.blockConcurrencyWhile(async () => {
             const latestQuips = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
-            if (latestQuips[eventName] === nowMs) {
+            if (latestQuips[eventName] === reservationTs) {
               delete latestQuips[eventName];
               await this.ctx.storage.put("event_quip_cooldowns", latestQuips);
             }

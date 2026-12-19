@@ -422,6 +422,7 @@ export async function callOpenAICompatibleStream({
 
 export async function runOpenAICompatibleCascade({ providers, systemPrompt, userPrompt }) {
   let lastError = null;
+  const failedProviders = [];
   for (const p of providers) {
     if (!p?.apiKey) continue;
     const label = Array.isArray(p.models) ? `${p.name} (${p.models.join(', ')})` : `${p.name} (${p.model})`;
@@ -441,21 +442,24 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
       });
       if (!text) {
         lastError = `Empty response from ${label}`;
+        failedProviders.push(p);
         continue;
       }
       const { verdict, reason } = extractVerdict(text);
       if (!verdict) {
         console.warn(`${label} returned no valid verdict (${reason}); trying next provider.`);
         lastError = reason;
+        failedProviders.push(p);
         continue;
       }
-      return { reviewBody: text, provider: p.name, providerModel: p.model || null, verdict };
+      return { reviewBody: text, provider: p.name, providerModel: p.model || null, winnerProvider: p, failedProviders, verdict };
     } catch (err) {
       lastError = err?.message || String(err);
+      failedProviders.push(p);
       console.warn(`Provider ${label} failed: ${lastError}`);
     }
   }
-  return { reviewBody: null, provider: null, verdict: null, lastError };
+  return { reviewBody: null, provider: null, failedProviders, verdict: null, lastError };
 }
 
 export async function postCommentWithRetry({ repo, prNumber, githubToken, body, maxAttempts = 4 }) {
