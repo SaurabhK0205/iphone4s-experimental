@@ -1879,14 +1879,27 @@ export class TarsSession extends DurableObject {
           }
 
           if (wakeCheck && !awaitingReply && !matchesTarsWakePhrase(transcript)) {
+            let respConvState = CONVERSATION_STATES.IDLE_WAKE_LISTENING;
             await this.ctx.blockConcurrencyWhile(async () => {
               const sc = (await this.ctx.storage.get("conversation_state")) || {};
+              const nowCleanupMs = Date.now();
+              const stateChangedSinceEntry =
+                (sc.updated_at || 0) > convNowMs ||
+                Boolean(turnId && sc.last_turn_id && sc.last_turn_id !== turnId);
+              const hasActiveNewerWindow =
+                sc.state === CONVERSATION_STATES.AWAITING_USER_REPLY &&
+                nowCleanupMs <= (sc.awaiting_reply_until || 0) &&
+                stateChangedSinceEntry;
+              if (hasActiveNewerWindow) {
+                respConvState = sc.state;
+                return;
+              }
               if (sc.state === CONVERSATION_STATES.AWAITING_USER_REPLY) {
                 await this.ctx.storage.put("conversation_state", {
                   ...sc,
                   state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
                   awaiting_reply_until: 0,
-                  updated_at: Date.now(),
+                  updated_at: nowCleanupMs,
                 });
               }
             });
@@ -1894,7 +1907,7 @@ export class TarsSession extends DurableObject {
               type: "wake_ignored",
               transcript: transcript || "",
               stt_ms: sttMs,
-              conversation_state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+              conversation_state: respConvState,
             });
             return;
           }

@@ -789,3 +789,63 @@ test("TarsSession event quip expecting reply preserves recent_turn_ids and appen
     globalThis.fetch = originalFetch;
   }
 });
+
+test("TarsSession wake_ignored cleanup does not clear a newer concurrent AWAITING_USER_REPLY window", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDateNow = Date.now;
+  let fakeNow = 1700000000000;
+  Date.now = () => fakeNow;
+  let releaseStt = null;
+  let sttStarted = null;
+  const sttStartedPromise = new Promise((resolve) => { sttStarted = resolve; });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("api.groq.com/openai/v1/audio/transcriptions")) {
+      sttStarted();
+      await new Promise((resolve) => { releaseStt = resolve; });
+      return new Response(JSON.stringify({ text: "just background chatter" }), { status: 200 });
+    }
+    if (u.includes("api.groq.com/openai/v1/chat/completions")) {
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "What are you building?", expression: "curious", expect_reply: true }) } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-wake-ignored-race");
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    // Start a wake_check audio turn that pauses in STT
+    const staleTurnPromise = session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "stale-wake-1",
+      audio_b64: Buffer.from("RIFF0000WAVEfmt ").toString("base64"),
+      wake_check: true,
+      include_tts: false,
+    }));
+    await sttStartedPromise;
+
+    // While STT is in flight, advance controlled clock and open AWAITING_USER_REPLY
+    fakeNow += 50;
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "conversation_interrupted",
+    }));
+    assert.equal(store.get("conversation_state").state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+
+    // Finish STT with non-wake speech; wake_ignored must NOT clear the newer reply window
+    fakeNow += 50;
+    releaseStt();
+    await staleTurnPromise;
+
+    assert.equal(store.get("conversation_state").state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    const ignoredMsg = ws.sent.find((m) => m.type === "wake_ignored");
+    assert.ok(ignoredMsg);
+    assert.equal(ignoredMsg.conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+  } finally {
+    Date.now = originalDateNow;
+    globalThis.fetch = originalFetch;
+  }
+});

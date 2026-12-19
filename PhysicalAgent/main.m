@@ -1663,12 +1663,12 @@ typedef enum {
             _convTimingMutexInit = YES;
         }
     }
-    if (_convTimingMutexInit) pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
     _suppressWakeUntil = 0.0;
     _wakeUtteranceWasAwaitingReply = NO;
-    if (_convTimingMutexInit) pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     _pendingExpectReply = NO;
     _launchTurnPrefix = [[NSString stringWithFormat:@"%08x", (unsigned int)arc4random()] copy];
     _turnCounter = 0;
@@ -2430,11 +2430,11 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
         [self cleanupCurrentTTSFile];
         [self setSpeaking:NO];
         _pendingExpectReply = NO;
-        pthread_mutex_lock(&_convTimingMutex);
+        BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
         _suppressWakeUntil = 0.0;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
-        pthread_mutex_unlock(&_convTimingMutex);
+        if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
         if (_edgeClient && _edgeClient.isConnected) {
             [_edgeClient sendJSON:@{ @"type": @"conversation_interrupted" }];
         }
@@ -3850,19 +3850,19 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         _micMeterTimer = nil;
     }
     [self setSpeaking:NO];
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     _suppressWakeUntil = CACurrentMediaTime() + 0.6;
     if (flag && _pendingExpectReply) {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
-        pthread_mutex_unlock(&_convTimingMutex);
+        if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
         [self setStatusTitle:@"TARS // AWAITING REPLY" subtitle:@"Listening for your reply..."];
     } else {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateIdleWakeListening;
         _awaitingReplyUntil = 0.0;
-        pthread_mutex_unlock(&_convTimingMutex);
+        if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
         [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
     }
     if (_reactionTimer) {
@@ -3886,11 +3886,11 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
     [self setSpeaking:NO];
     _pendingExpectReply = NO;
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     _suppressWakeUntil = CACurrentMediaTime() + 0.6;
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
     if (_reactionTimer) {
         [_reactionTimer invalidate];
@@ -4164,21 +4164,21 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         [self revertToNeutral];
     }
 
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     BOOL replyTimedOut = (_conversationState == PAConvStateAwaitingUserReply && now > _awaitingReplyUntil);
     if (replyTimedOut) {
         _conversationState = PAConvStateConversationTimeout;
         _awaitingReplyUntil = 0.0;
     }
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     if (replyTimedOut) {
         _pendingExpectReply = NO;
         if (_edgeClient && _edgeClient.isConnected) {
             [_edgeClient sendJSON:@{ @"type": @"conversation_timeout" }];
         }
-        pthread_mutex_lock(&_convTimingMutex);
+        BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
         _conversationState = PAConvStateIdleWakeListening;
-        pthread_mutex_unlock(&_convTimingMutex);
+        if (convLocked2) pthread_mutex_unlock(&_convTimingMutex);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
     }
 
@@ -4711,26 +4711,19 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 }
 
 - (int)currentConvState {
-    if (!_convTimingMutexInit) return _conversationState;
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     int state = _conversationState;
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     return state;
 }
 
 - (void)resetConversationToIdleNotifyEdge:(BOOL)notifyEdge {
     _pendingExpectReply = NO;
-    if (_convTimingMutexInit) {
-        pthread_mutex_lock(&_convTimingMutex);
-        _conversationState = PAConvStateIdleWakeListening;
-        _awaitingReplyUntil = 0.0;
-        _wakeUtteranceWasAwaitingReply = NO;
-        pthread_mutex_unlock(&_convTimingMutex);
-    } else {
-        _conversationState = PAConvStateIdleWakeListening;
-        _awaitingReplyUntil = 0.0;
-        _wakeUtteranceWasAwaitingReply = NO;
-    }
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
+    _conversationState = PAConvStateIdleWakeListening;
+    _awaitingReplyUntil = 0.0;
+    _wakeUtteranceWasAwaitingReply = NO;
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     if (notifyEdge && _edgeClient && _edgeClient.isConnected) {
         [_edgeClient sendJSON:@{ @"type": @"conversation_timeout" }];
     }
@@ -4739,9 +4732,9 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
     if (count == 0 || !_wakeListeningActive || !_wakeRingBuffer || _wakeUtteranceInFlight) return;
     NSTimeInterval now = CACurrentMediaTime();
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     BOOL suppressed = (now < _suppressWakeUntil);
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     if (_isSpeaking || (_audioPlayer && [_audioPlayer isPlaying]) || suppressed) {
         return;
     }
@@ -4767,10 +4760,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             _wakeSpeechSampleCount = 0;
             _wakeActiveVoiceSamples = 0;
             _wakePeakSpeechDB = -96.0f;
-            pthread_mutex_lock(&_convTimingMutex);
+            BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = (now <= _awaitingReplyUntil) ? PAConvStateAwaitingUserReply : PAConvStateIdleWakeListening;
             _wakeUtteranceWasAwaitingReply = NO;
-            pthread_mutex_unlock(&_convTimingMutex);
+            if (convLocked2) pthread_mutex_unlock(&_convTimingMutex);
         }
         _wakeRingFilled = 0;
         _wakeRingWritePos = 0;
@@ -4804,10 +4797,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if (!_wakeSpeechActive) {
         if (dbfs >= onsetDB) {
             _wakeSpeechActive = YES;
-            pthread_mutex_lock(&_convTimingMutex);
+            BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _wakeUtteranceWasAwaitingReply = (_conversationState == PAConvStateAwaitingUserReply && now <= _awaitingReplyUntil);
             _conversationState = PAConvStateUserSpeaking;
-            pthread_mutex_unlock(&_convTimingMutex);
+            if (convLocked2) pthread_mutex_unlock(&_convTimingMutex);
             _wakeLastVoiceTime = now;
             _wakePeakSpeechDB = dbfs;
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
@@ -4847,12 +4840,12 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
         if (activeVoiceSamples < kWakeMinVoicedSamples) {
             NSLog(@"[Wake] Dropped short transient (%lu voiced samples)", (unsigned long)activeVoiceSamples);
-            pthread_mutex_lock(&_convTimingMutex);
+            BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = (_wakeUtteranceWasAwaitingReply && now <= _awaitingReplyUntil)
                 ? PAConvStateAwaitingUserReply
                 : PAConvStateIdleWakeListening;
             _wakeUtteranceWasAwaitingReply = NO;
-            pthread_mutex_unlock(&_convTimingMutex);
+            if (convLocked2) pthread_mutex_unlock(&_convTimingMutex);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setWakeListeningVisualState:NO levelDB:-60.0f];
             });
@@ -4970,11 +4963,11 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     [self stopWakeListener];
 
     _wakeUtteranceInFlight = YES;
-    pthread_mutex_lock(&_convTimingMutex);
+    BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     BOOL wasAwaitingReply = _wakeUtteranceWasAwaitingReply;
     _wakeUtteranceWasAwaitingReply = NO;
     _conversationState = PAConvStateProcessing;
-    pthread_mutex_unlock(&_convTimingMutex);
+    if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
     NSUInteger sendWakeGen = _wakeGen;
     NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                         (_launchTurnPrefix ? _launchTurnPrefix : @"0"),
@@ -5532,9 +5525,9 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         if (!expectReplyObj) expectReplyObj = [action objectForKey:@"expect_reply"];
         BOOL expectReply = ([expectReplyObj isKindOfClass:[NSNumber class]] && [expectReplyObj boolValue]);
         _pendingExpectReply = NO;
-        pthread_mutex_lock(&_convTimingMutex);
+        BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
         _conversationState = PAConvStateTarsSpeaking;
-        pthread_mutex_unlock(&_convTimingMutex);
+        if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
         if ([speech isKindOfClass:[NSString class]]) {
             [_edgeLastSpeech release];
             _edgeLastSpeech = [speech copy];
@@ -5627,7 +5620,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         if (fallbackSeq != self->_edgeTtsSeq) return;
                         [self setSpeaking:NO];
                         self->_pendingExpectReply = NO;
-                        pthread_mutex_lock(&self->_convTimingMutex);
+                        BOOL convLocked = (self->_convTimingMutexInit && pthread_mutex_lock(&self->_convTimingMutex) == 0);
                         self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
                         if (expectReply) {
                             self->_conversationState = PAConvStateAwaitingUserReply;
@@ -5636,7 +5629,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                             self->_conversationState = PAConvStateIdleWakeListening;
                             self->_awaitingReplyUntil = 0.0;
                         }
-                        pthread_mutex_unlock(&self->_convTimingMutex);
+                        if (convLocked) pthread_mutex_unlock(&self->_convTimingMutex);
                         [self scheduleWakeListenerRestart:0.5];
                     });
                 });
@@ -5650,7 +5643,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                 if (fallbackSeq != self->_edgeTtsSeq) return;
                 [self setSpeaking:NO];
                 self->_pendingExpectReply = NO;
-                pthread_mutex_lock(&self->_convTimingMutex);
+                BOOL convLocked = (self->_convTimingMutexInit && pthread_mutex_lock(&self->_convTimingMutex) == 0);
                 self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
                 if (expectReply) {
                     self->_conversationState = PAConvStateAwaitingUserReply;
@@ -5659,14 +5652,14 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     self->_conversationState = PAConvStateIdleWakeListening;
                     self->_awaitingReplyUntil = 0.0;
                 }
-                pthread_mutex_unlock(&self->_convTimingMutex);
+                if (convLocked) pthread_mutex_unlock(&self->_convTimingMutex);
                 [self scheduleWakeListenerRestart:0.5];
             });
         } else {
             // Camera inspection follow-up will issue its own turn and spoken action.
-            pthread_mutex_lock(&_convTimingMutex);
+            BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = PAConvStateProcessing;
-            pthread_mutex_unlock(&_convTimingMutex);
+            if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
         }
     }
 }
