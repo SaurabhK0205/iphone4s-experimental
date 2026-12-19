@@ -36,10 +36,11 @@ ssh-keyscan -p 22 192.168.0.158 >> /tmp/iphone_host_keys.pub
 ssh-keygen -lf /tmp/iphone_host_keys.pub
 
 # 3. On the iPhone itself (via local terminal / trusted device screen),
-#    verify the SHA256 fingerprint for the specific key type you will trust (e.g. ssh-rsa):
+#    verify the SHA256 fingerprint and public key in /etc/ssh/ssh_host_rsa_key.pub:
 #      ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
-# 4. Install ONLY the specific key type whose fingerprint matched (never copy unverified lines):
-grep 'ssh-rsa ' /tmp/iphone_host_keys.pub > ~/.ssh/iphone_known_hosts
+# 4. Install ONLY the specific endpoint lines whose fingerprint matched the device key
+#    (replace VERIFIED_KEY_B64 with the exact verified base64 public key from the device):
+grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub > ~/.ssh/iphone_known_hosts
 chmod 600 ~/.ssh/iphone_known_hosts
 rm -f /tmp/iphone_host_keys.pub
 ```

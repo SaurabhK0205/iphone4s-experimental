@@ -17,18 +17,20 @@ BOOL PAIsStrictJSONNumber(id obj) {
 BOOL PAIsValidSoundName(NSString *name) {
     if (![name isKindOfClass:[NSString class]] || [name length] == 0 || [name length] > 32) return NO;
     static NSSet *allowed = nil;
-    if (!allowed) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         allowed = [[NSSet alloc] initWithObjects:
             @"tock", @"chirp", @"robot", @"confirm", @"tink",
             @"begin", @"cancel", @"shutter", @"tweet", @"mail", @"beep", @"alarm", nil];
-    }
+    });
     return [allowed containsObject:name];
 }
 
 BOOL PAIsValidExpressionName(NSString *name) {
     if (![name isKindOfClass:[NSString class]] || [name length] == 0 || [name length] > 32) return NO;
     static NSSet *allowed = nil;
-    if (!allowed) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         allowed = [[NSSet alloc] initWithObjects:
             @"neutral", @"happy", @"glee",
             @"blink_high", @"blink-high", @"blinkhigh",
@@ -45,17 +47,18 @@ BOOL PAIsValidExpressionName(NSString *name) {
             @"awe", @"amazed", @"amazement",
             @"disgust", @"curious", @"thinking", @"alert", @"confused",
             @"glance_left", @"glance_right", @"tired", nil];
-    }
+    });
     return [allowed containsObject:[name lowercaseString]];
 }
 
 BOOL PAIsValidOrientationName(NSString *name) {
     if (![name isKindOfClass:[NSString class]]) return NO;
     static NSSet *allowed = nil;
-    if (!allowed) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         allowed = [[NSSet alloc] initWithObjects:
             @"portrait", @"landscape_left", @"landscape_right", @"landscape", @"upside_down", nil];
-    }
+    });
     return [allowed containsObject:name];
 }
 
@@ -68,10 +71,11 @@ BOOL PAIsValidCameraName(NSString *name, BOOL allowBoth) {
 BOOL PAIsValidVoiceSpeaker(NSString *speaker) {
     if (![speaker isKindOfClass:[NSString class]]) return NO;
     static NSSet *allowed = nil;
-    if (!allowed) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         allowed = [[NSSet alloc] initWithObjects:
             @"troy", @"daniel", @"draco", @"orion", @"angus", @"hyperion", nil];
-    }
+    });
     return [allowed containsObject:[speaker lowercaseString]];
 }
 
