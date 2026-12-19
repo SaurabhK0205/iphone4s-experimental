@@ -159,6 +159,8 @@ async function processChunkWorker(workerId) {
     const part = `${index + 1}/${chunks.length}`;
     let activeProviders = providers.filter((p) => (skipProviderUntilChunk.get(p) || 0) <= index);
     if (activeProviders.length === 0) {
+      skipProviderUntilChunk.clear();
+      consecutiveProviderFailures.clear();
       activeProviders = providers;
     }
     const userPrompt = formatChunkPrompt({ prNumber: PR_NUMBER, index: index + 1, total: chunks.length, chunk });

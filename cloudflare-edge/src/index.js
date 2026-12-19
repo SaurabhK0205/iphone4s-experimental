@@ -1489,13 +1489,17 @@ export class TarsSession extends DurableObject {
       const releaseReservedQuipCooldown = async () => {
         if (!reservedQuipCooldown) return;
         reservedQuipCooldown = false;
-        await this.ctx.blockConcurrencyWhile(async () => {
-          const latestQuips = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
-          if (latestQuips[eventName] === nowMs) {
-            delete latestQuips[eventName];
-            await this.ctx.storage.put("event_quip_cooldowns", latestQuips);
-          }
-        });
+        try {
+          await this.ctx.blockConcurrencyWhile(async () => {
+            const latestQuips = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
+            if (latestQuips[eventName] === nowMs) {
+              delete latestQuips[eventName];
+              await this.ctx.storage.put("event_quip_cooldowns", latestQuips);
+            }
+          });
+        } catch {
+          // Best-effort cleanup; ignore storage failure during error teardown
+        }
       };
 
       if (msg.request_quip === true && !quipThrottled && (this._pendingTurns || 0) > 0) {
@@ -1509,6 +1513,8 @@ export class TarsSession extends DurableObject {
       }
 
       if (msg.request_quip === true && !quipThrottled && (this._pendingTurns || 0) === 0) {
+        let quipSent = false;
+        try {
         const eventIdentity = await loadIdentityStore(this.env, sessionId);
         const quipPrompts = {
           shake: mood.annoyance >= 45
@@ -1628,7 +1634,6 @@ export class TarsSession extends DurableObject {
                 await this.ctx.storage.put("conversation_state", eventConvState);
               }
             });
-            let quipSent = false;
             try {
               ws.send(
                 JSON.stringify({
@@ -1650,13 +1655,14 @@ export class TarsSession extends DurableObject {
             } catch {
               // Socket already closed
             }
-            if (!quipSent) {
-              await releaseReservedQuipCooldown();
-            }
             return;
           }
         }
-        await releaseReservedQuipCooldown();
+        } finally {
+          if (!quipSent) {
+            await releaseReservedQuipCooldown();
+          }
+        }
       }
 
       ws.send(
