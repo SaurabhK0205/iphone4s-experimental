@@ -1079,5 +1079,62 @@ class TestTarsCloudBrain(unittest.TestCase):
         self.assertGreater(checked_count, 5, "Should verify multiple repository files")
 
 
+class TestDeskCompanionSSHSecurity(unittest.TestCase):
+    def test_rejects_insecure_strict_host_key_checking(self):
+        from desk_companion import DeskCompanion
+
+        for insecure in ("no", "off", "false", "accept-new"):
+            with self.assertRaises(ValueError):
+                DeskCompanion(strict_host_key_checking=insecure)
+
+    def test_missing_known_hosts_fails_closed(self):
+        from desk_companion import DeskCompanion
+
+        missing = os.path.join(tempfile.gettempdir(), "nonexistent_iphone_known_hosts_audit")
+        comp = DeskCompanion(host="127.0.0.1", port=8888, ssh_port=2222, known_hosts=missing)
+        res = comp._download_file("/tmp/companion_test.jpg", os.path.join(tempfile.gettempdir(), "out.jpg"))
+        self.assertEqual(res.get("error"), "known_hosts_missing")
+
+    def test_changed_fingerprint_returns_host_key_verification_failed(self):
+        from desk_companion import DeskCompanion
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kh = os.path.join(tmpdir, "iphone_known_hosts")
+            with open(kh, "w", encoding="utf-8") as f:
+                f.write("[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
+            comp = DeskCompanion(host="127.0.0.1", port=8888, ssh_port=2222, known_hosts=kh)
+            fake_proc = MagicMock(returncode=1, stderr=b"REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.\n")
+            with patch("subprocess.run", return_value=fake_proc):
+                res = comp._download_file("/tmp/companion_test.jpg", os.path.join(tmpdir, "out.jpg"), retries=2)
+            self.assertEqual(res.get("error"), "host_key_verification_failed")
+
+    def test_trusted_known_hosts_passes_strict_flags(self):
+        from desk_companion import DeskCompanion
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kh = os.path.join(tmpdir, "iphone_known_hosts")
+            with open(kh, "w", encoding="utf-8") as f:
+                f.write("[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
+            local_out = os.path.join(tmpdir, "out.jpg")
+            comp = DeskCompanion(host="127.0.0.1", port=8888, ssh_port=2222, known_hosts=kh)
+
+            seen_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                if cmd[0] == "scp":
+                    part_path = cmd[-1]
+                    with open(part_path, "wb") as pf:
+                        pf.write(b"jpegbytes")
+                return MagicMock(returncode=0, stderr=b"")
+
+            with patch("subprocess.run", side_effect=fake_run):
+                res = comp._download_file("/tmp/companion_test.jpg", local_out, retries=1)
+            self.assertEqual(res.get("status"), "ok")
+            self.assertTrue(os.path.exists(local_out))
+            self.assertIn("StrictHostKeyChecking=yes", seen_cmds[0])
+            self.assertIn(f"UserKnownHostsFile={kh}", seen_cmds[0])
+
+
 if __name__ == "__main__":
     unittest.main()

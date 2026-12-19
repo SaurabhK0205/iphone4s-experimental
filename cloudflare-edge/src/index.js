@@ -1283,15 +1283,30 @@ export class TarsSession extends DurableObject {
     if (msgType === "event") {
       const nowMs = Date.now();
       const eventName = typeof msg.event === "string" ? msg.event.trim().toLowerCase() : "";
+      const eventCooldownsMs = {
+        mic_blow: 6000,
+        shake: 4000,
+        obstruction: 4000,
+        ignored_prompt: 15000,
+        spontaneous_roast: 60000,
+      };
+      const cooldownMs = eventCooldownsMs[eventName] || 0;
       let personality;
       let mood;
       let stats;
       let absenceSec;
       let updatedPersonality;
       let unknownEvent = false;
+      let throttled = false;
       const deltas = {};
 
       await this.ctx.blockConcurrencyWhile(async () => {
+        const cooldowns = (await this.ctx.storage.get("event_cooldowns")) || {};
+        const lastAt = cooldowns[eventName] || 0;
+        if (cooldownMs > 0 && lastAt && (nowMs - lastAt) < cooldownMs) {
+          throttled = true;
+          return;
+        }
         ({ personality } = await loadIdentityStore(this.env, sessionId));
         mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
         stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
@@ -1353,11 +1368,27 @@ export class TarsSession extends DurableObject {
             // Keep the current personality when the write fails.
           }
         }
-        await Promise.all([
+        if (cooldownMs > 0) {
+          cooldowns[eventName] = nowMs;
+        }
+        const puts = [
           this.ctx.storage.put("mood", mood),
           this.ctx.storage.put("interaction_stats", stats),
-        ]);
+        ];
+        if (cooldownMs > 0) {
+          puts.push(this.ctx.storage.put("event_cooldowns", cooldowns));
+        }
+        await Promise.all(puts);
       });
+
+      if (throttled) {
+        try {
+          ws.send(JSON.stringify({ type: "event_throttled", event: eventName }));
+        } catch {
+          // Socket already closed
+        }
+        return;
+      }
 
       if (unknownEvent) {
         ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
@@ -1431,23 +1462,35 @@ export class TarsSession extends DurableObject {
             };
           }
           if (quipResult) {
-            const tts = msg.include_tts !== false
-              ? await synthesizeSpeechB64(this.env, quipResult.action.speech, eventIdentity.preferences?.voice_speaker || "draco")
-              : null;
-            ws.send(
-              JSON.stringify({
-                type: "action",
-                transcript: `[event:${eventName}]`,
-                action: quipResult.action,
-                provider: quipResult.provider,
-                personality: updatedPersonality,
-                mood,
-                preferences: eventIdentity.preferences,
-                tts_audio_b64: tts?.audio_b64 || "",
-                tts_format: tts?.format || "",
-                tts_provider: tts?.provider || "",
-              })
-            );
+            let tts = null;
+            if (msg.include_tts !== false) {
+              try {
+                const synthFn = typeof this.env?.synthesizeSpeech === "function"
+                  ? this.env.synthesizeSpeech
+                  : synthesizeSpeechB64;
+                tts = await synthFn(this.env, quipResult.action.speech, eventIdentity.preferences?.voice_speaker || "draco");
+              } catch (ttsErr) {
+                console.warn(`[event:${eventName}] TTS failed:`, ttsErr?.message || ttsErr);
+              }
+            }
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: "action",
+                  transcript: `[event:${eventName}]`,
+                  action: quipResult.action,
+                  provider: quipResult.provider,
+                  personality: updatedPersonality,
+                  mood,
+                  preferences: eventIdentity.preferences,
+                  tts_audio_b64: tts?.audio_b64 || "",
+                  tts_format: tts?.format || "",
+                  tts_provider: tts?.provider || "",
+                })
+              );
+            } catch {
+              // Socket already closed
+            }
             return;
           }
         }

@@ -422,3 +422,113 @@ test("synthesizeSpeechB64 skips Groq Orpheus for accent speakers", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+function createMockDOContext(sessionId = "session-a") {
+  const store = new Map();
+  let lockChain = Promise.resolve();
+  return {
+    store,
+    ctx: {
+      storage: {
+        async get(key) {
+          return store.get(key);
+        },
+        async put(key, value) {
+          store.set(key, structuredClone(value));
+        },
+      },
+      blockConcurrencyWhile(fn) {
+        const next = lockChain.then(() => fn(), () => fn());
+        lockChain = next.catch(() => {});
+        return next;
+      },
+    },
+    makeWS() {
+      const sent = [];
+      return {
+        sent,
+        send(raw) {
+          sent.push(JSON.parse(raw));
+        },
+        deserializeAttachment() {
+          return { sessionId };
+        },
+      };
+    },
+  };
+}
+
+test("TarsSession throttles concurrent mic_blow events without mutating mood or stats twice", async () => {
+  const { ctx, store, makeWS } = createMockDOContext("session-blow");
+  const session = new edge.TarsSession(ctx, {});
+  const ws = makeWS();
+  await Promise.all([
+    session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "mic_blow", request_quip: false })),
+    session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "mic_blow", request_quip: false })),
+  ]);
+  const throttled = ws.sent.filter((m) => m.type === "event_throttled");
+  const states = ws.sent.filter((m) => m.type === "identity_state");
+  assert.equal(throttled.length, 1);
+  assert.equal(states.length, 1);
+  assert.equal(store.get("interaction_stats").blow_count_total, 1);
+});
+
+test("TarsSession spontaneous_roast does not update last_interaction_at and is cooldown-isolated per session", async () => {
+  const mockA = createMockDOContext("session-a");
+  const mockB = createMockDOContext("session-b");
+  const fixedTs = 1700000000000;
+  mockA.store.set("interaction_stats", {
+    total_turns: 2,
+    ignore_streak: 0,
+    shake_count_total: 0,
+    obstruction_count_total: 0,
+    blow_count_total: 0,
+    last_interaction_at: fixedTs,
+  });
+
+  const sessionA = new edge.TarsSession(mockA.ctx, {});
+  const sessionB = new edge.TarsSession(mockB.ctx, {});
+  const wsA = mockA.makeWS();
+  const wsB = mockB.makeWS();
+
+  await sessionA.webSocketMessage(wsA, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  await sessionA.webSocketMessage(wsA, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  await sessionB.webSocketMessage(wsB, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+
+  assert.equal(mockA.store.get("interaction_stats").last_interaction_at, fixedTs);
+  assert.equal(wsA.sent.filter((m) => m.type === "event_throttled").length, 1);
+  assert.equal(wsB.sent.filter((m) => m.type === "identity_state").length, 1);
+});
+
+test("TarsSession preserves event cooldown across Durable Object hibernation/reconstruction", async () => {
+  const { ctx, makeWS } = createMockDOContext("session-hibernate");
+  const session1 = new edge.TarsSession(ctx, {});
+  const ws1 = makeWS();
+  await session1.webSocketMessage(ws1, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  assert.equal(ws1.sent[0].type, "identity_state");
+
+  // Simulate DO hibernation: new TarsSession instance constructed over the same persisted storage
+  const session2 = new edge.TarsSession(ctx, {});
+  const ws2 = makeWS();
+  await session2.webSocketMessage(ws2, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  assert.equal(ws2.sent[0].type, "event_throttled");
+});
+
+test("TarsSession delivers text action even when TTS synthesis throws during event quip", async () => {
+  const { ctx, makeWS } = createMockDOContext("session-tts-fail");
+  let ttsCalled = false;
+  const env = {
+    async synthesizeSpeech() {
+      ttsCalled = true;
+      throw new Error("tts_injected_rejection");
+    },
+  };
+  const session = new edge.TarsSession(ctx, env);
+  const ws = makeWS();
+  await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "mic_blow", request_quip: true }));
+  assert.equal(ttsCalled, true);
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0].type, "action");
+  assert.equal(ws.sent[0].tts_audio_b64, "");
+  assert.ok(ws.sent[0].action.speech.length > 0);
+});
