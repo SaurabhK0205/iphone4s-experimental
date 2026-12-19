@@ -88,7 +88,7 @@ const providers = [
       apiKey: NVIDIA_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b',
       idleTimeoutMs: 45000,
-      overallTimeoutMs: 180000,
+      overallTimeoutMs: 300000,
     },
   ] : []),
   ...(OPENROUTER_API_KEY ? [
@@ -98,7 +98,7 @@ const providers = [
       apiKey: OPENROUTER_API_KEY,
       model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
       idleTimeoutMs: 45000,
-      overallTimeoutMs: 180000,
+      overallTimeoutMs: 300000,
       extraHeaders: {
         'HTTP-Referer': `https://github.com/${REPO}`,
         'X-Title': 'PhysicalAgent-PR-Reviewer',
@@ -113,7 +113,7 @@ const providers = [
       model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
       maxTokens: 16384,
       idleTimeoutMs: 30000,
-      overallTimeoutMs: 120000,
+      overallTimeoutMs: 180000,
     },
   ] : []),
   ...(GROQ_API_KEY ? [
