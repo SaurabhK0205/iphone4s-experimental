@@ -30,6 +30,7 @@ typedef struct {
 } PAMicBlowDecision;
 
 void PAMicBlowStateReset(PAMicBlowState *state, uint32_t generation);
+void PAMicBlowStateResetGeneration(PAMicBlowState *state, uint32_t generation);
 PAMicBlowMetrics PAMicBlowAnalyzeSamples(const int16_t *samples, size_t count);
 PAMicBlowDecision PAMicBlowEvaluateBuffer(PAMicBlowState *state,
                                           uint32_t generation,

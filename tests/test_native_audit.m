@@ -122,6 +122,19 @@ static void testWakeBlowDetector(void) {
     ASSERT_TRUE(genState.generation == 7 && genState.streak == 0 && !genState.needsRearm && genState.lastDetectTime == 0.0,
                 "explicit reset clears all detector state");
 
+    // 10b. Listener restart via PAMicBlowStateResetGeneration preserves 8s cooldown
+    PAMicBlowState restartState;
+    PAMicBlowStateReset(&restartState, 1);
+    for (int i = 0; i < 4; i++) {
+        PAMicBlowEvaluateBuffer(&restartState, 1, blowMetrics, 60.0 + i * 0.04);
+    }
+    PAMicBlowStateResetGeneration(&restartState, 2);
+    PAMicBlowDecision quickRestartDec = { false, false, false, false };
+    for (int i = 0; i < 4; i++) {
+        quickRestartDec = PAMicBlowEvaluateBuffer(&restartState, 2, blowMetrics, 62.0 + i * 0.04);
+    }
+    ASSERT_FALSE(quickRestartDec.shouldTriggerEvent, "listener restart within 8s must preserve cooldown");
+
     // 11. Multiple instances do not share state
     PAMicBlowState instA, instB;
     PAMicBlowStateReset(&instA, 1);
@@ -417,6 +430,7 @@ static void testWebSocketParser(void) {
         PAEdgeWebSocketClient *c = makeReadyWSClient(del);
         [getReadBuffer(c) appendData:buildServerFrame(0x81, NO, [@"{\"type\":\"stale\"}" dataUsingEncoding:NSUTF8StringEncoding])];
         [c processReadBufferForGeneration:999]; // mismatched gen
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
         ASSERT_TRUE([del.messages count] == 0, "stale stream generation must not process frames");
         (void)getFragmentBuffer(c);
         (void)setUint8Ivar;
@@ -435,11 +449,15 @@ static void testCommandValidator(void) {
     // Valid commands
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"ping"}, &err, &details) isEqualToString:@"ping"], "ping valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"expression", @"name": @"happy"}, &err, &details) isEqualToString:@"expression"], "expression valid");
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"expression", @"name": @"sad_down"}, &err, &details) isEqualToString:@"expression"], "expression sad_down valid");
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"expression", @"name": @"glance_left"}, &err, &details) isEqualToString:@"expression"], "expression glance_left valid");
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"orientation"}, &err, &details) isEqualToString:@"orientation"], "orientation omitted valid");
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"procedural_eye_params", @"left": @[@1.0, @0.5]}, &err, &details) isEqualToString:@"procedural_eye_params"], "single-eye update valid");
+    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"edge_voice_turn", @"duration": @0}, &err, &details) isEqualToString:@"edge_voice_turn"], "edge_voice_turn duration=0 VAD valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"sound", @"name": @"tink"}, &err, &details) isEqualToString:@"sound"], "sound valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"snapshot", @"camera": @"front"}, &err, &details) isEqualToString:@"snapshot"], "snapshot valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"torch", @"enable": @YES}, &err, &details) isEqualToString:@"torch"], "torch valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"edge_connect", @"url": @"wss://tars.example.workers.dev/ws"}, &err, &details) isEqualToString:@"edge_connect"], "edge_connect wss valid");
-    ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"edge_connect", @"url": @"ws://127.0.0.1:8787/ws"}, &err, &details) isEqualToString:@"edge_connect"], "edge_connect ws loopback valid");
     ASSERT_TRUE([PAValidateCommandPayload(@{@"command": @"play_audio", @"path": @"/tmp/tts_reply.wav"}, &err, &details) isEqualToString:@"play_audio"], "play_audio valid");
 
     // Malformed / invalid commands
@@ -450,11 +468,12 @@ static void testCommandValidator(void) {
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"sound", @"name": @"rm_rf"}, &err, &details) == nil, "unknown sound name rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"snapshot", @"camera": @"left"}, &err, &details) == nil, "invalid camera rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"torch", @"enable": @"true"}, &err, &details) == nil, "string torch.enable rejected");
+    ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"set_proximity_mode", @"mode": @1.5}, &err, &details) == nil, "fractional set_proximity_mode rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"brightness", @"level": @5.0}, &err, &details) == nil, "out-of-range brightness.level rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"brightness", @"level": [NSDecimalNumber notANumber]}, &err, &details) == nil, "NaN brightness.level rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"play_audio", @"path": @"/tmp/../etc/passwd"}, &err, &details) == nil, "path traversal rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"play_audio", @"path": @"/etc/passwd"}, &err, &details) == nil, "non-tmp path rejected");
-    ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"edge_connect", @"url": @"ws://192.168.1.50:8787/ws"}, &err, &details) == nil, "non-loopback ws:// rejected");
+    ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"edge_connect", @"url": @"ws://127.0.0.1:8787/ws"}, &err, &details) == nil, "insecure ws:// rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"edge_set_voice", @"speaker": @"bad_speaker"}, &err, &details) == nil, "unknown speaker rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"behaviour_event", @"event": @123}, &err, &details) == nil, "non-string behaviour_event rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"drop_table"}, &err, &details) == nil, "unknown command rejected");

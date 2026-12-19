@@ -1291,27 +1291,22 @@ export class TarsSession extends DurableObject {
         spontaneous_roast: 60000,
       };
       const cooldownMs = eventCooldownsMs[eventName] || 0;
-      this._lastEventAt = this._lastEventAt || {};
-      if (cooldownMs > 0 && this._lastEventAt[eventName] && (nowMs - this._lastEventAt[eventName]) < cooldownMs) {
-        try {
-          ws.send(JSON.stringify({ type: "event_throttled", event: eventName }));
-        } catch {
-          // Socket already closed
-        }
-        return;
-      }
-      if (cooldownMs > 0) {
-        this._lastEventAt[eventName] = nowMs;
-      }
       let personality;
       let mood;
       let stats;
       let absenceSec;
       let updatedPersonality;
       let unknownEvent = false;
+      let throttled = false;
       const deltas = {};
 
       await this.ctx.blockConcurrencyWhile(async () => {
+        const cooldowns = (await this.ctx.storage.get("event_cooldowns")) || {};
+        const lastAt = cooldowns[eventName] || 0;
+        if (cooldownMs > 0 && lastAt && (nowMs - lastAt) < cooldownMs) {
+          throttled = true;
+          return;
+        }
         ({ personality } = await loadIdentityStore(this.env, sessionId));
         mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
         stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
@@ -1373,11 +1368,27 @@ export class TarsSession extends DurableObject {
             // Keep the current personality when the write fails.
           }
         }
-        await Promise.all([
+        if (cooldownMs > 0) {
+          cooldowns[eventName] = nowMs;
+        }
+        const puts = [
           this.ctx.storage.put("mood", mood),
           this.ctx.storage.put("interaction_stats", stats),
-        ]);
+        ];
+        if (cooldownMs > 0) {
+          puts.push(this.ctx.storage.put("event_cooldowns", cooldowns));
+        }
+        await Promise.all(puts);
       });
+
+      if (throttled) {
+        try {
+          ws.send(JSON.stringify({ type: "event_throttled", event: eventName }));
+        } catch {
+          // Socket already closed
+        }
+        return;
+      }
 
       if (unknownEvent) {
         ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
@@ -1454,7 +1465,10 @@ export class TarsSession extends DurableObject {
             let tts = null;
             if (msg.include_tts !== false) {
               try {
-                tts = await synthesizeSpeechB64(this.env, quipResult.action.speech, eventIdentity.preferences?.voice_speaker || "draco");
+                const synthFn = typeof this.env?.synthesizeSpeech === "function"
+                  ? this.env.synthesizeSpeech
+                  : synthesizeSpeechB64;
+                tts = await synthFn(this.env, quipResult.action.speech, eventIdentity.preferences?.voice_speaker || "draco");
               } catch (ttsErr) {
                 console.warn(`[event:${eventName}] TTS failed:`, ttsErr?.message || ttsErr);
               }

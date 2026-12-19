@@ -30,11 +30,21 @@ BOOL PAIsValidExpressionName(NSString *name) {
     static NSSet *allowed = nil;
     if (!allowed) {
         allowed = [[NSSet alloc] initWithObjects:
-            @"neutral", @"happy", @"glee", @"surprised", @"skeptic", @"skeptical",
-            @"skepticism", @"annoyed", @"angry", @"anger", @"sleep", @"sleepy",
-            @"sleepy_eyes", @"asleep", @"thinking", @"sad", @"scared", @"afraid",
-            @"awe", @"amazed", @"amazement", @"tired", @"fury", @"mad",
-            @"determined", @"focused", @"bored", @"frustrated", nil];
+            @"neutral", @"happy", @"glee",
+            @"blink_high", @"blink-high", @"blinkhigh",
+            @"blink_low", @"blink-low", @"blinklow",
+            @"sad_down", @"sad_looking_down", @"sad",
+            @"sad_up", @"sad_looking_up", @"pleading",
+            @"worried", @"focused", @"determined", @"focused_determined",
+            @"annoyed", @"surprised", @"skeptic", @"skeptical", @"skepticism",
+            @"frustrated", @"bored", @"frustrated_bored", @"unimpressed",
+            @"sleepy", @"sleepy_eyes", @"sleep", @"asleep",
+            @"suspicious", @"squint",
+            @"angry", @"anger", @"furious", @"fury", @"mad",
+            @"scared", @"fear", @"afraid",
+            @"awe", @"amazed", @"amazement",
+            @"disgust", @"curious", @"thinking", @"alert", @"confused",
+            @"glance_left", @"glance_right", @"tired", nil];
     }
     return [allowed containsObject:[name lowercaseString]];
 }
@@ -83,11 +93,8 @@ BOOL PAIsValidEdgeWebSocketURL(NSString *urlString) {
     if (!url) return NO;
     NSString *scheme = [[url scheme] lowercaseString];
     NSString *host = [[url host] lowercaseString];
-    if ([scheme isEqualToString:@"wss"]) return ([host length] > 0);
-    if ([scheme isEqualToString:@"ws"]) {
-        return ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"]);
-    }
-    return NO;
+    // PAEdgeWebSocketClient enforces TLS (wss://) for all connections.
+    return ([scheme isEqualToString:@"wss"] && [host length] > 0);
 }
 
 static BOOL PAFail(NSString **outErr, NSString **outDetails, NSString *code, NSString *details) {
@@ -183,26 +190,42 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
     if ([cmd isEqualToString:@"procedural_eye_params"]) {
         id leftObj = [cmdDict objectForKey:@"left"];
         id rightObj = [cmdDict objectForKey:@"right"];
-        if (![leftObj isKindOfClass:[NSArray class]] || ![rightObj isKindOfClass:[NSArray class]]) {
-            PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' and 'right' arrays are required");
+        if (!leftObj && !rightObj) {
+            PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' or 'right' array is required");
             return nil;
         }
-        NSArray *leftArr = (NSArray *)leftObj;
-        NSArray *rightArr = (NSArray *)rightObj;
-        if ([leftArr count] == 0 || [leftArr count] > 32 || [rightArr count] == 0 || [rightArr count] > 32) {
-            PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' and 'right' arrays must have 1..32 elements");
-            return nil;
-        }
-        for (id item in leftArr) {
-            if (!PAIsStrictJSONNumber(item)) {
-                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' elements must be finite numbers");
+        if (leftObj) {
+            if (![leftObj isKindOfClass:[NSArray class]]) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' must be an array");
                 return nil;
             }
-        }
-        for (id item in rightArr) {
-            if (!PAIsStrictJSONNumber(item)) {
-                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' elements must be finite numbers");
+            NSArray *leftArr = (NSArray *)leftObj;
+            if ([leftArr count] == 0 || [leftArr count] > 32) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' array must have 1..32 elements");
                 return nil;
+            }
+            for (id item in leftArr) {
+                if (!PAIsStrictJSONNumber(item)) {
+                    PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' elements must be finite numbers");
+                    return nil;
+                }
+            }
+        }
+        if (rightObj) {
+            if (![rightObj isKindOfClass:[NSArray class]]) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' must be an array");
+                return nil;
+            }
+            NSArray *rightArr = (NSArray *)rightObj;
+            if ([rightArr count] == 0 || [rightArr count] > 32) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' array must have 1..32 elements");
+                return nil;
+            }
+            for (id item in rightArr) {
+                if (!PAIsStrictJSONNumber(item)) {
+                    PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' elements must be finite numbers");
+                    return nil;
+                }
             }
         }
         if (!PAValidateFloatField(cmdDict, @"duration", 0.0, 60.0, NO, outErrorCode, outErrorDetails)) return nil;
@@ -242,7 +265,8 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
     }
 
     if ([cmd isEqualToString:@"orientation"]) {
-        if (!PAIsValidOrientationName([cmdDict objectForKey:@"orientation"])) {
+        id orientObj = [cmdDict objectForKey:@"orientation"];
+        if (orientObj && !PAIsValidOrientationName(orientObj)) {
             PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'orientation' must be portrait, landscape_left, landscape_right, landscape, or upside_down");
             return nil;
         }
@@ -279,7 +303,18 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
     }
 
     if ([cmd isEqualToString:@"set_proximity_mode"]) {
-        if (!PAValidateFloatField(cmdDict, @"mode", 0.0, 3.0, NO, outErrorCode, outErrorDetails)) return nil;
+        id modeObj = [cmdDict objectForKey:@"mode"];
+        if (modeObj) {
+            if (!PAIsStrictJSONNumber(modeObj)) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'mode' must be a finite integer in [0, 3]");
+                return nil;
+            }
+            double mv = [modeObj doubleValue];
+            if (mv < 0.0 || mv > 3.0 || floor(mv) != mv) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'mode' must be an integer in [0, 3]");
+                return nil;
+            }
+        }
         return cmd;
     }
 
@@ -301,7 +336,7 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
         id urlObj = [cmdDict objectForKey:@"url"];
         id edgeTokObj = [cmdDict objectForKey:@"edge_token"];
         if (urlObj && !PAIsValidEdgeWebSocketURL(urlObj)) {
-            PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'url' must be a valid wss:// (or loopback ws://) URL");
+            PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'url' must be a valid wss:// URL");
             return nil;
         }
         if (edgeTokObj && (![edgeTokObj isKindOfClass:[NSString class]] || [(NSString *)edgeTokObj length] > 1024)) {
@@ -348,7 +383,18 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
     }
 
     if ([cmd isEqualToString:@"edge_voice_turn"]) {
-        if (!PAValidateFloatField(cmdDict, @"duration", 0.5, 30.0, NO, outErrorCode, outErrorDetails)) return nil;
+        id durObj = [cmdDict objectForKey:@"duration"];
+        if (durObj) {
+            if (!PAIsStrictJSONNumber(durObj)) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'duration' must be a finite number");
+                return nil;
+            }
+            double dv = [durObj doubleValue];
+            if (dv != 0.0 && (dv < 0.5 || dv > 30.0)) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'duration' must be 0 (VAD) or in [0.5, 30.0]");
+                return nil;
+            }
+        }
         id visObj = [cmdDict objectForKey:@"with_vision"];
         if (visObj && !PAIsStrictJSONBoolean(visObj)) {
             PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'with_vision' must be a JSON boolean");

@@ -10,6 +10,13 @@ void PAMicBlowStateReset(PAMicBlowState *state, uint32_t generation) {
     state->lastDetectTime = 0.0;
 }
 
+void PAMicBlowStateResetGeneration(PAMicBlowState *state, uint32_t generation) {
+    if (!state) return;
+    state->generation = generation;
+    state->streak = 0;
+    state->needsRearm = false;
+}
+
 PAMicBlowMetrics PAMicBlowAnalyzeSamples(const int16_t *samples, size_t count) {
     PAMicBlowMetrics metrics = { -96.0f, 0.0f, 1.0f };
     if (!samples || count == 0) {

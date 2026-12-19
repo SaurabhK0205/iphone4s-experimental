@@ -500,28 +500,35 @@ test("TarsSession spontaneous_roast does not update last_interaction_at and is c
   assert.equal(wsB.sent.filter((m) => m.type === "identity_state").length, 1);
 });
 
+test("TarsSession preserves event cooldown across Durable Object hibernation/reconstruction", async () => {
+  const { ctx, makeWS } = createMockDOContext("session-hibernate");
+  const session1 = new edge.TarsSession(ctx, {});
+  const ws1 = makeWS();
+  await session1.webSocketMessage(ws1, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  assert.equal(ws1.sent[0].type, "identity_state");
+
+  // Simulate DO hibernation: new TarsSession instance constructed over the same persisted storage
+  const session2 = new edge.TarsSession(ctx, {});
+  const ws2 = makeWS();
+  await session2.webSocketMessage(ws2, JSON.stringify({ type: "event", event: "spontaneous_roast", request_quip: false }));
+  assert.equal(ws2.sent[0].type, "event_throttled");
+});
+
 test("TarsSession delivers text action even when TTS synthesis throws during event quip", async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => {
-    throw new Error("network_disabled_in_test");
+  const { ctx, makeWS } = createMockDOContext("session-tts-fail");
+  let ttsCalled = false;
+  const env = {
+    async synthesizeSpeech() {
+      ttsCalled = true;
+      throw new Error("tts_injected_rejection");
+    },
   };
-  try {
-    const { ctx, makeWS } = createMockDOContext("session-tts-fail");
-    const env = {
-      AI: {
-        async run() {
-          throw new Error("tts_down");
-        },
-      },
-    };
-    const session = new edge.TarsSession(ctx, env);
-    const ws = makeWS();
-    await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "mic_blow", request_quip: true }));
-    assert.equal(ws.sent.length, 1);
-    assert.equal(ws.sent[0].type, "action");
-    assert.equal(ws.sent[0].tts_audio_b64, "");
-    assert.ok(ws.sent[0].action.speech.length > 0);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  const session = new edge.TarsSession(ctx, env);
+  const ws = makeWS();
+  await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "mic_blow", request_quip: true }));
+  assert.equal(ttsCalled, true);
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0].type, "action");
+  assert.equal(ws.sent[0].tts_audio_b64, "");
+  assert.ok(ws.sent[0].action.speech.length > 0);
 });

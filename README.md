@@ -27,16 +27,21 @@ No web CRUD wrappers. Pure native Objective-C/C communicating directly over USB 
 ### First-Time SSH Host-Key Enrollment
 `start_companion.sh` and `desk_companion.py` enforce `StrictHostKeyChecking=yes` against a dedicated `~/.ssh/iphone_known_hosts` file (override with `COMPANION_KNOWN_HOSTS` and `COMPANION_SSH_KEY`). Never trust a scanned key without verifying its fingerprint through a trusted local channel first:
 ```bash
-# 1. Scan the host key into a temporary file (do not trust it yet)
-ssh-keyscan -p 2222 127.0.0.1 > /tmp/iphone_host_key.pub
-ssh-keygen -lf /tmp/iphone_host_key.pub
+# 1. Ensure the USB SSH forwarder is running for USB enrollment:
+iproxy 2222 22 &
 
-# 2. On the iPhone itself (via local terminal / trusted device screen),
-#    verify the SHA256 fingerprint matches /etc/ssh/ssh_host_*_key.pub:
+# 2. Scan the USB endpoint (and Wi-Fi endpoint if using Wi-Fi fallback) into a temporary file:
+ssh-keyscan -p 2222 127.0.0.1 > /tmp/iphone_host_keys.pub
+ssh-keyscan -p 22 192.168.0.158 >> /tmp/iphone_host_keys.pub
+ssh-keygen -lf /tmp/iphone_host_keys.pub
+
+# 3. On the iPhone itself (via local terminal / trusted device screen),
+#    verify the SHA256 fingerprint for the specific key type you will trust (e.g. ssh-rsa):
 #      ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
-# 3. Only after the fingerprints match, enroll the key:
-mv /tmp/iphone_host_key.pub ~/.ssh/iphone_known_hosts
+# 4. Install ONLY the specific key type whose fingerprint matched (never copy unverified lines):
+grep 'ssh-rsa ' /tmp/iphone_host_keys.pub > ~/.ssh/iphone_known_hosts
 chmod 600 ~/.ssh/iphone_known_hosts
+rm -f /tmp/iphone_host_keys.pub
 ```
 
 ### Launch the Companion

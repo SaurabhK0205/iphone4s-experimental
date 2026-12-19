@@ -36,12 +36,15 @@ fi
 # 4. Ensure PhysicalAgent.app is running on the iPhone
 echo "[+] Ensuring PhysicalAgent is running on iPhone screen..."
 SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
+SSH_KEY="${SSH_KEY/#\~\//$HOME/}"
 KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
 if [ ! -f "$KNOWN_HOSTS_FILE" ]; then
     echo "ERROR: iPhone SSH known_hosts file not found at $KNOWN_HOSTS_FILE" >&2
-    echo "Scan to a temporary file, verify its SHA256 fingerprint against /etc/ssh/ssh_host_*_key.pub on the device, then enroll:" >&2
-    echo "  ssh-keyscan -p 2222 127.0.0.1 > /tmp/iphone_host_key.pub && ssh-keygen -lf /tmp/iphone_host_key.pub" >&2
-    echo "  mv /tmp/iphone_host_key.pub \"$KNOWN_HOSTS_FILE\" && chmod 600 \"$KNOWN_HOSTS_FILE\"" >&2
+    echo "Start iproxy 2222 22 (USB), scan to a temp file, verify the SHA256 fingerprint against /etc/ssh/ssh_host_*_key.pub on the device, and install only the verified key:" >&2
+    echo "  ssh-keyscan -p 2222 127.0.0.1 > /tmp/iphone_usb_keys.pub && ssh-keygen -lf /tmp/iphone_usb_keys.pub" >&2
+    echo "  grep 'ssh-rsa ' /tmp/iphone_usb_keys.pub >> \"$KNOWN_HOSTS_FILE\" && chmod 600 \"$KNOWN_HOSTS_FILE\"" >&2
+    echo "If using Wi-Fi fallback (192.168.0.158:22), scan and verify that endpoint too before enrolling." >&2
     exit 1
 fi
 ssh -i "$SSH_KEY" -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" root@127.0.0.1 \

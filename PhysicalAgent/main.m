@@ -4905,7 +4905,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
 
     _wakeGen++;
-    PAMicBlowStateReset(&_micBlowState, (uint32_t)_wakeGen);
+    PAMicBlowStateResetGeneration(&_micBlowState, (uint32_t)_wakeGen);
     _wakeListeningActive = YES;
 
     UInt32 bufBytes = kWakeBufSamples * sizeof(int16_t);
@@ -4946,7 +4946,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeSpeechSampleCount = 0;
     _wakeActiveVoiceSamples = 0;
     _wakeGen++;
-    PAMicBlowStateReset(&_micBlowState, (uint32_t)_wakeGen);
+    PAMicBlowStateResetGeneration(&_micBlowState, (uint32_t)_wakeGen);
 
     if (_wakeQueue) {
         AudioQueueStop(_wakeQueue, true);
@@ -6319,14 +6319,23 @@ static void *SocketServerThread(void *arg) {
                             return;
                         }
                         NSString *urlStr = [cmdDict objectForKey:@"url"];
-                        NSString *token = [cmdDict objectForKey:@"token"];
                         NSString *edgeToken = [cmdDict objectForKey:@"edge_token"];
-                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
-                            NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
-                            edgeToken = [edgePrefs objectForKey:@"edge_token"];
+                        NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+                        NSString *defaultUrl = [edgePrefs objectForKey:@"edge_url"];
+                        if (![defaultUrl isKindOfClass:[NSString class]] || [defaultUrl length] == 0) {
+                            defaultUrl = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
                         }
                         if (!urlStr || ![urlStr isKindOfClass:[NSString class]] || [urlStr length] == 0) {
-                            urlStr = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
+                            urlStr = defaultUrl;
+                        }
+                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
+                            NSString *targetHost = [[[NSURL URLWithString:urlStr] host] lowercaseString];
+                            NSString *trustedHost = [[[NSURL URLWithString:defaultUrl] host] lowercaseString];
+                            if (targetHost && trustedHost && [targetHost isEqualToString:trustedHost]) {
+                                edgeToken = [edgePrefs objectForKey:@"edge_token"];
+                            } else {
+                                edgeToken = nil;
+                            }
                         }
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (g_viewController) {
