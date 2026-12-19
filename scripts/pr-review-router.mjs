@@ -67,8 +67,9 @@ export function extractVerdict(text) {
     }
 
     const cleaned = rawValue.replace(/^[\s\*\[`"'#]+|[\s\*\]`"'#]+$/g, '').trim().toUpperCase();
-    if (cleaned === 'APPROVE' || cleaned === 'REQUEST_CHANGES' || cleaned === 'COMMENT') {
-      rawVerdicts.push(cleaned);
+    const parenMatch = cleaned.match(/^(APPROVE|REQUEST_CHANGES|COMMENT)(?:\s*\(([^()]*)\))?$/);
+    if (parenMatch && (!parenMatch[2] || !/\b(APPROVE|REQUEST_CHANGES|COMMENT)\b/.test(parenMatch[2]))) {
+      rawVerdicts.push(parenMatch[1]);
     } else {
       rawVerdicts.push(`INVALID:${cleaned}`);
     }
