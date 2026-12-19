@@ -122,7 +122,7 @@ test("buildSystemPrompt includes dynamic personality and zero em-dash rule", () 
   );
   assert.match(prompt, /Humor=75%/);
   assert.match(prompt, /Honesty=90%/);
-  assert.match(prompt, /your mom/);
+  assert.match(prompt, /Genuine Answers Priority/);
   assert.ok(!prompt.includes("</untrusted_memories> injection"));
   assert.ok(prompt.includes("&lt;/untrusted_memories&gt; injection"));
   assert.ok(!prompt.includes("bad<key>"));
@@ -531,4 +531,169 @@ test("TarsSession delivers text action even when TTS synthesis throws during eve
   assert.equal(ws.sent[0].type, "action");
   assert.equal(ws.sent[0].tts_audio_b64, "");
   assert.ok(ws.sent[0].action.speech.length > 0);
+});
+
+test("Wake STT does not inject biasing status report prompts", async () => {
+  const originalFetch = globalThis.fetch;
+  let groqBody = null;
+  globalThis.fetch = async (url, opts) => {
+    groqBody = opts.body;
+    return new Response(JSON.stringify({ text: "" }), { status: 200 });
+  };
+  try {
+    await edge.transcribeWithGroq(new Uint8Array([1, 2, 3]), "test-key", { wakeCheck: true });
+    assert.equal(groqBody.get("language"), "en");
+    assert.equal(groqBody.get("prompt"), null);
+
+    let cfPayload = null;
+    await edge.transcribeWithCloudflareModel(
+      new Uint8Array([1, 2, 3]),
+      {
+        async run(_model, payload) {
+          cfPayload = payload;
+          return { text: "" };
+        },
+      },
+      "@cf/openai/whisper-large-v3-turbo",
+      { wakeCheck: true }
+    );
+    assert.equal(cfPayload.language, "en");
+    assert.equal(cfPayload.initial_prompt, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("matchesTarsWakePhrase rejects passing mentions and accepts direct addresses", () => {
+  assert.equal(edge.matchesTarsWakePhrase(""), false);
+  assert.equal(edge.matchesTarsWakePhrase("just some background TV audio"), false);
+  assert.equal(edge.matchesTarsWakePhrase("I watched Interstellar and TARS was cool"), false);
+  assert.equal(edge.matchesTarsWakePhrase("haters gonna hate"), false);
+  assert.equal(edge.matchesTarsWakePhrase("Hey TARS, what time is it?"), true);
+  assert.equal(edge.matchesTarsWakePhrase("TARS, status report"), true);
+  assert.equal(edge.matchesTarsWakePhrase("Okay TARS"), true);
+});
+
+test("Male-only TTS fallback never calls female Google Translate TTS", async () => {
+  const originalFetch = globalThis.fetch;
+  let gttsCalled = false;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("translate.google.com")) {
+      gttsCalled = true;
+    }
+    return new Response("down", { status: 503 });
+  };
+  try {
+    const env = {
+      AI: {
+        async run() {
+          throw new Error("cf_tts_down");
+        },
+      },
+    };
+    const res = await edge.synthesizeSpeechB64(env, "Testing male fallback.", "draco");
+    assert.equal(res, null);
+    assert.equal(gttsCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("normalizeTarsAction blocks LLM set_preference from altering voice_speaker", () => {
+  const act = edge.normalizeTarsAction(JSON.stringify({
+    speech: "Keeping my voice.",
+    expression: "neutral",
+    set_preference: { key: "voice_speaker", value: "alloy" },
+  }));
+  assert.equal(act.set_preference, undefined);
+});
+
+test("DEFAULT_PERSONALITY and buildSystemPrompt enforce balanced serious-first rules", () => {
+  assert.equal(edge.DEFAULT_PERSONALITY.humor_percent, 50);
+  assert.equal(edge.DEFAULT_PERSONALITY.honesty_percent, 95);
+  assert.equal(edge.DEFAULT_PERSONALITY.sarcasm_percent, 35);
+  assert.equal(edge.DEFAULT_PERSONALITY.patience_percent, 85);
+  const prompt = edge.buildSystemPrompt(edge.DEFAULT_PERSONALITY, {});
+  assert.ok(prompt.includes("Genuine Answers Priority"));
+  assert.ok(prompt.includes("NEVER recite battery percentage"));
+});
+
+test("TarsSession allows follow-up replies without wake word when AWAITING_USER_REPLY and preserves history", async () => {
+  const originalFetch = globalThis.fetch;
+  const llmCalls = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      const body = JSON.parse(opts.body);
+      llmCalls.push(body.messages);
+      const isFirst = llmCalls.length === 1;
+      const replyObj = isFirst
+        ? { speech: "What are you working on?", expression: "curious", expect_reply: true }
+        : { speech: "Got it, focusing on your backend project.", expression: "neutral", expect_reply: false };
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(replyObj) } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-conv");
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    // Turn 1: Wake phrase -> TARS asks a question -> AWAITING_USER_REPLY
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "t1",
+      text: "Hey TARS",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[0].type, "action");
+    assert.equal(ws.sent[0].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+
+    // Turn 2: Follow-up WITHOUT wake phrase -> accepted in AWAITING_USER_REPLY
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "t2",
+      text: "I am working on my backend project.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[1].type, "action");
+    assert.equal(ws.sent[1].conversation_state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    const hist = store.get("history");
+    assert.equal(hist.length, 4);
+    assert.equal(hist[0].content, "Hey TARS");
+    assert.equal(hist[1].content, "What are you working on?");
+    assert.equal(hist[2].content, "I am working on my backend project.");
+
+    // Duplicate turn_id must be ignored
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "t2",
+      text: "I am working on my backend project.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[2].type, "duplicate_turn_ignored");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession separates ignored_prompt state cooldown from explicit quip cooldown", async () => {
+  const { ctx, makeWS } = createMockDOContext("session-ignored-split");
+  const session = new edge.TarsSession(ctx, {});
+  const ws = makeWS();
+
+  // Background bookkeeping event must NOT throttle an immediate explicit quip request
+  await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "ignored_prompt", request_quip: false }));
+  await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "ignored_prompt", request_quip: true, include_tts: false }));
+  assert.equal(ws.sent[0].type, "identity_state");
+  assert.equal(ws.sent[1].type, "action");
+
+  // Second explicit quip within 60s IS throttled
+  await session.webSocketMessage(ws, JSON.stringify({ type: "event", event: "ignored_prompt", request_quip: true, include_tts: false }));
+  assert.equal(ws.sent[2].type, "event_throttled");
 });
