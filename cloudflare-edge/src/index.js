@@ -1365,6 +1365,7 @@ export class TarsSession extends DurableObject {
       let unknownEvent = false;
       let stateThrottled = false;
       let quipThrottled = false;
+      let reservedQuipCooldown = false;
       const deltas = {};
 
       await this.ctx.blockConcurrencyWhile(async () => {
@@ -1384,6 +1385,11 @@ export class TarsSession extends DurableObject {
         absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
         if (stateThrottled) {
           updatedPersonality = personality;
+          if (isQuipRequest && !quipThrottled && quipCooldownMs > 0 && (this._pendingTurns || 0) === 0) {
+            quipCooldowns[eventName] = nowMs;
+            reservedQuipCooldown = true;
+            await this.ctx.storage.put("event_quip_cooldowns", quipCooldowns);
+          }
           return;
         }
 
@@ -1446,12 +1452,19 @@ export class TarsSession extends DurableObject {
         if (stateCooldownMs > 0) {
           stateCooldowns[eventName] = nowMs;
         }
+        if (isQuipRequest && !quipThrottled && quipCooldownMs > 0 && (this._pendingTurns || 0) === 0) {
+          quipCooldowns[eventName] = nowMs;
+          reservedQuipCooldown = true;
+        }
         const puts = [
           this.ctx.storage.put("mood", mood),
           this.ctx.storage.put("interaction_stats", stats),
         ];
         if (stateCooldownMs > 0) {
           puts.push(this.ctx.storage.put("event_state_cooldowns", stateCooldowns));
+        }
+        if (reservedQuipCooldown) {
+          puts.push(this.ctx.storage.put("event_quip_cooldowns", quipCooldowns));
         }
         await Promise.all(puts);
       });
@@ -1467,6 +1480,28 @@ export class TarsSession extends DurableObject {
 
       if (unknownEvent) {
         ws.send(JSON.stringify({ type: "error", error: "unknown_event_type" }));
+        return;
+      }
+
+      const releaseReservedQuipCooldown = async () => {
+        if (!reservedQuipCooldown) return;
+        reservedQuipCooldown = false;
+        await this.ctx.blockConcurrencyWhile(async () => {
+          const latestQuips = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
+          if (latestQuips[eventName] === nowMs) {
+            delete latestQuips[eventName];
+            await this.ctx.storage.put("event_quip_cooldowns", latestQuips);
+          }
+        });
+      };
+
+      if (msg.request_quip === true && !quipThrottled && (this._pendingTurns || 0) > 0) {
+        await releaseReservedQuipCooldown();
+        try {
+          ws.send(JSON.stringify({ type: "event_throttled", event: eventName, reason: "turn_in_progress" }));
+        } catch {
+          // Socket already closed
+        }
         return;
       }
 
@@ -1549,6 +1584,12 @@ export class TarsSession extends DurableObject {
               }
             }
             if ((this._pendingTurns || 0) > 0) {
+              await releaseReservedQuipCooldown();
+              try {
+                ws.send(JSON.stringify({ type: "event_throttled", event: eventName, reason: "turn_in_progress" }));
+              } catch {
+                // Socket already closed
+              }
               return;
             }
             let eventConvState = null;
@@ -1606,16 +1647,13 @@ export class TarsSession extends DurableObject {
             } catch {
               // Socket already closed
             }
-            if (quipSent && quipCooldownMs > 0) {
-              await this.ctx.blockConcurrencyWhile(async () => {
-                const latestQuips = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
-                latestQuips[eventName] = Date.now();
-                await this.ctx.storage.put("event_quip_cooldowns", latestQuips);
-              });
+            if (!quipSent) {
+              await releaseReservedQuipCooldown();
             }
             return;
           }
         }
+        await releaseReservedQuipCooldown();
       }
 
       ws.send(

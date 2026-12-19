@@ -5808,10 +5808,6 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     _proximityEpisodeGen++;
     [self stopProximityMonitor];
     [self stopWakeListener];
-    if (_convTimingMutexInit) {
-        pthread_mutex_destroy(&_convTimingMutex);
-        _convTimingMutexInit = NO;
-    }
     [super viewDidUnload];
 }
 

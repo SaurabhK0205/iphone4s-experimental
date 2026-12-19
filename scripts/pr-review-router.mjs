@@ -448,7 +448,7 @@ export async function runOpenAICompatibleCascade({ providers, systemPrompt, user
         lastError = reason;
         continue;
       }
-      return { reviewBody: text, provider: p.name, verdict };
+      return { reviewBody: text, provider: p.name, providerModel: p.model || null, verdict };
     } catch (err) {
       lastError = err?.message || String(err);
       console.warn(`Provider ${label} failed: ${lastError}`);
