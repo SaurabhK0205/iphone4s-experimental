@@ -40,15 +40,15 @@ BOOL PAIsValidExpressionName(NSString *name) {
             @"sad_down", @"sad_looking_down", @"sad",
             @"sad_up", @"sad_looking_up", @"pleading",
             @"worried", @"focused", @"determined", @"focused_determined",
-            @"annoyed", @"surprised", @"skeptic", @"skeptical", @"skepticism",
+            @"annoyed", @"surprised", @"skeptic", @"skepticism",
             @"frustrated", @"bored", @"frustrated_bored", @"unimpressed",
             @"sleepy", @"sleepy_eyes", @"sleep", @"asleep",
             @"suspicious", @"squint",
-            @"angry", @"anger", @"furious", @"fury", @"mad",
-            @"scared", @"fear", @"afraid",
-            @"awe", @"amazed", @"amazement",
+            @"angry", @"anger", @"furious", @"fury",
+            @"scared", @"fear",
+            @"awe", @"amazement",
             @"disgust", @"curious", @"thinking", @"alert", @"confused",
-            @"glance_left", @"glance_right", @"tired", nil];
+            @"glance_left", @"glance_right", nil];
     });
     return [allowed containsObject:[name lowercaseString]];
 }
@@ -206,8 +206,8 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
                 return nil;
             }
             NSArray *leftArr = (NSArray *)leftObj;
-            if ([leftArr count] == 0 || [leftArr count] > 32) {
-                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' array must have 1..32 elements");
+            if ([leftArr count] < 25 || [leftArr count] > 32) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'left' array must have 25..32 elements");
                 return nil;
             }
             for (id item in leftArr) {
@@ -223,8 +223,8 @@ NSString *PAValidateCommandPayload(NSDictionary *cmdDict, NSString **outErrorCod
                 return nil;
             }
             NSArray *rightArr = (NSArray *)rightObj;
-            if ([rightArr count] == 0 || [rightArr count] > 32) {
-                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' array must have 1..32 elements");
+            if ([rightArr count] < 25 || [rightArr count] > 32) {
+                PAFail(outErrorCode, outErrorDetails, @"invalid_parameter", @"'right' array must have 25..32 elements");
                 return nil;
             }
             for (id item in rightArr) {

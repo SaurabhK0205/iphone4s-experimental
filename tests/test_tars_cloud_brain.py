@@ -911,8 +911,11 @@ class TestTarsCloudBrain(unittest.TestCase):
 
     def test_download_failure_removes_partial_file(self):
         from desk_companion import DeskCompanion
-        companion = DeskCompanion()
         with tempfile.TemporaryDirectory() as tmpdir:
+            kh = os.path.join(tmpdir, "iphone_known_hosts")
+            with open(kh, "w", encoding="utf-8") as f:
+                f.write("[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
+            companion = DeskCompanion(known_hosts=kh)
             target = os.path.join(tmpdir, "capture.wav")
 
             def fake_run(*args, **_kwargs):
@@ -1092,7 +1095,9 @@ class TestDeskCompanionSSHSecurity(unittest.TestCase):
 
         missing = os.path.join(tempfile.gettempdir(), "nonexistent_iphone_known_hosts_audit")
         comp = DeskCompanion(host="127.0.0.1", port=8888, ssh_port=2222, known_hosts=missing)
-        res = comp._download_file("/tmp/companion_test.jpg", os.path.join(tempfile.gettempdir(), "out.jpg"))
+        with patch("subprocess.run") as mock_run:
+            res = comp._download_file("/tmp/companion_test.jpg", os.path.join(tempfile.gettempdir(), "out.jpg"))
+        mock_run.assert_not_called()
         self.assertEqual(res.get("error"), "known_hosts_missing")
 
     def test_changed_fingerprint_returns_host_key_verification_failed(self):
