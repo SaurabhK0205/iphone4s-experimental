@@ -477,6 +477,12 @@ static void testCommandValidator(void) {
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"edge_set_voice", @"speaker": @"bad_speaker"}, &err, &details) == nil, "unknown speaker rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"behaviour_event", @"event": @123}, &err, &details) == nil, "non-string behaviour_event rejected");
     ASSERT_TRUE(PAValidateCommandPayload(@{@"command": @"drop_table"}, &err, &details) == nil, "unknown command rejected");
+
+    // NSJSONSerialization round-trip verification for JSON booleans vs numbers
+    NSDictionary *parsedBool = [NSJSONSerialization JSONObjectWithData:[@"{\"command\":\"torch\",\"enable\":true}" dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    NSDictionary *parsedNum = [NSJSONSerialization JSONObjectWithData:[@"{\"command\":\"torch\",\"enable\":1}" dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    ASSERT_TRUE([PAValidateCommandPayload(parsedBool, &err, &details) isEqualToString:@"torch"], "NSJSONSerialization boolean true accepted");
+    ASSERT_TRUE(PAValidateCommandPayload(parsedNum, &err, &details) == nil, "NSJSONSerialization number 1 rejected as boolean");
 }
 
 int main(int argc, const char *argv[]) {

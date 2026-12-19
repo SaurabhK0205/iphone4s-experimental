@@ -2,13 +2,15 @@
 #import <math.h>
 
 BOOL PAIsStrictJSONBoolean(id obj) {
-    return (obj != nil &&
-            [obj isKindOfClass:[NSNumber class]] &&
+    if (!obj) return NO;
+    if (obj == (id)kCFBooleanTrue || obj == (id)kCFBooleanFalse) return YES;
+    return ([obj isKindOfClass:[NSNumber class]] &&
             CFGetTypeID((CFTypeRef)obj) == CFBooleanGetTypeID());
 }
 
 BOOL PAIsStrictJSONNumber(id obj) {
     if (!obj || ![obj isKindOfClass:[NSNumber class]]) return NO;
+    if (obj == (id)kCFBooleanTrue || obj == (id)kCFBooleanFalse) return NO;
     if (CFGetTypeID((CFTypeRef)obj) == CFBooleanGetTypeID()) return NO;
     double v = [obj doubleValue];
     return !isnan(v) && !isinf(v);
