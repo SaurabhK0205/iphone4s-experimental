@@ -681,30 +681,53 @@ static NSData *PABase64DecodeString(NSString *b64String) {
     while ([_readBuffer length] >= 2) {
         const uint8_t *bytes = (const uint8_t *)[_readBuffer bytes];
         NSUInteger totalLen = [_readBuffer length];
+        if ((bytes[0] & 0x70) != 0) {
+            [self handleDisconnectWithMessage:@"protocol_error_rsv_bits" forGeneration:streamGen];
+            return;
+        }
         BOOL fin = (bytes[0] & 0x80) != 0;
         uint8_t opcode = bytes[0] & 0x0F;
+        if (opcode != 0x0 && opcode != 0x1 && opcode != 0x2 &&
+            opcode != 0x8 && opcode != 0x9 && opcode != 0xA) {
+            [self handleDisconnectWithMessage:@"protocol_error_invalid_opcode" forGeneration:streamGen];
+            return;
+        }
         BOOL masked = (bytes[1] & 0x80) != 0;
+        if (masked) {
+            [self handleDisconnectWithMessage:@"protocol_error_masked_server_frame" forGeneration:streamGen];
+            return;
+        }
         uint64_t payloadLen = bytes[1] & 0x7F;
+        BOOL isControl = (opcode == 0x8 || opcode == 0x9 || opcode == 0xA);
+        if (isControl && (!fin || payloadLen > 125)) {
+            [self handleDisconnectWithMessage:@"protocol_error_control_frame" forGeneration:streamGen];
+            return;
+        }
         NSUInteger offset = 2;
 
         if (payloadLen == 126) {
             if (totalLen < offset + 2) return;
             payloadLen = ((uint64_t)bytes[offset] << 8) | (uint64_t)bytes[offset + 1];
+            if (payloadLen < 126) {
+                [self handleDisconnectWithMessage:@"protocol_error_non_minimal_length" forGeneration:streamGen];
+                return;
+            }
             offset += 2;
         } else if (payloadLen == 127) {
             if (totalLen < offset + 8) return;
+            if ((bytes[offset] & 0x80) != 0) {
+                [self handleDisconnectWithMessage:@"protocol_error_non_minimal_length" forGeneration:streamGen];
+                return;
+            }
             payloadLen = 0;
             for (int i = 0; i < 8; i++) {
                 payloadLen = (payloadLen << 8) | (uint64_t)bytes[offset + i];
             }
+            if (payloadLen < 65536) {
+                [self handleDisconnectWithMessage:@"protocol_error_non_minimal_length" forGeneration:streamGen];
+                return;
+            }
             offset += 8;
-        }
-
-        uint8_t maskKey[4] = {0, 0, 0, 0};
-        if (masked) {
-            if (totalLen < offset + 4) return;
-            memcpy(maskKey, bytes + offset, 4);
-            offset += 4;
         }
 
         if (payloadLen > kPAMaxFramePayloadBytes) {
@@ -713,24 +736,41 @@ static NSData *PABase64DecodeString(NSString *b64String) {
         }
         if (totalLen < offset + (NSUInteger)payloadLen) return;
 
-        NSMutableData *payload = [NSMutableData dataWithBytes:(bytes + offset) length:(NSUInteger)payloadLen];
-        if (masked && payloadLen > 0) {
-            uint8_t *pBytes = (uint8_t *)[payload mutableBytes];
-            for (NSUInteger i = 0; i < (NSUInteger)payloadLen; i++) {
-                pBytes[i] ^= maskKey[i % 4];
-            }
-        }
-
+        NSData *payload = [NSData dataWithBytes:(bytes + offset) length:(NSUInteger)payloadLen];
         [_readBuffer replaceBytesInRange:NSMakeRange(0, offset + (NSUInteger)payloadLen) withBytes:NULL length:0];
 
         if (opcode == 0x8) {
+            if ([payload length] == 1) {
+                [self handleDisconnectWithMessage:@"protocol_error_invalid_close_frame" forGeneration:streamGen];
+                return;
+            }
+            if ([payload length] >= 2) {
+                const uint8_t *cp = (const uint8_t *)[payload bytes];
+                uint16_t closeCode = ((uint16_t)cp[0] << 8) | (uint16_t)cp[1];
+                BOOL invalidCloseCode = (closeCode < 1000) ||
+                                        (closeCode == 1004) ||
+                                        (closeCode == 1005) ||
+                                        (closeCode == 1006) ||
+                                        (closeCode == 1015) ||
+                                        (closeCode >= 5000);
+                if (invalidCloseCode) {
+                    [self handleDisconnectWithMessage:@"protocol_error_invalid_close_code" forGeneration:streamGen];
+                    return;
+                }
+            }
+            if ([payload length] > 2) {
+                NSData *reasonData = [payload subdataWithRange:NSMakeRange(2, [payload length] - 2)];
+                NSString *reasonStr = [[NSString alloc] initWithData:reasonData encoding:NSUTF8StringEncoding];
+                BOOL validReason = (reasonStr != nil);
+                [reasonStr release];
+                if (!validReason) {
+                    [self handleDisconnectWithMessage:@"protocol_error_invalid_utf8" forGeneration:streamGen];
+                    return;
+                }
+            }
             [self handleDisconnectWithMessage:@"server_closed" forGeneration:streamGen];
             return;
         } else if (opcode == 0x9) {
-            if (!fin || [payload length] > 125) {
-                [self handleDisconnectWithMessage:@"protocol_error_control_frame" forGeneration:streamGen];
-                return;
-            }
             NSData *pong = [self buildFrameWithOpcode:0xA payload:payload];
             if (pong) {
                 if ([_writeBuffer length] + [pong length] > kPAMaxWriteBufferBytes) {
@@ -740,9 +780,12 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                 [_writeBuffer appendData:pong];
                 [self flushWriteBuffer];
             }
-        } else if (opcode == 0x1 || opcode == 0x0) {
+        } else if (opcode == 0xA) {
+            continue;
+        } else if (opcode == 0x1 || opcode == 0x2 || opcode == 0x0) {
             NSData *completePayload = nil;
-            if (opcode == 0x1) {
+            uint8_t messageOpcode = opcode;
+            if (opcode == 0x1 || opcode == 0x2) {
                 if (_fragmentOpcode != 0) {
                     [self handleDisconnectWithMessage:@"protocol_error_interleaved_frame" forGeneration:streamGen];
                     return;
@@ -754,11 +797,11 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                 } else {
                     [_fragmentBuffer setLength:0];
                     [_fragmentBuffer appendData:payload];
-                    _fragmentOpcode = 0x1;
+                    _fragmentOpcode = opcode;
                 }
             } else {
                 // opcode == 0x0 continuation frame per RFC 6455 section 5.4
-                if (_fragmentOpcode != 0x1) {
+                if (_fragmentOpcode != 0x1 && _fragmentOpcode != 0x2) {
                     [self handleDisconnectWithMessage:@"protocol_error_unexpected_continuation" forGeneration:streamGen];
                     return;
                 }
@@ -768,13 +811,21 @@ static NSData *PABase64DecodeString(NSString *b64String) {
                 }
                 [_fragmentBuffer appendData:payload];
                 if (fin) {
+                    messageOpcode = _fragmentOpcode;
                     completePayload = [[_fragmentBuffer copy] autorelease];
                     [_fragmentBuffer setLength:0];
                     _fragmentOpcode = 0;
                 }
             }
 
-            if (completePayload) {
+            if (completePayload && messageOpcode == 0x1) {
+                NSString *utf8Check = [[NSString alloc] initWithData:completePayload encoding:NSUTF8StringEncoding];
+                BOOL validUTF8 = (utf8Check != nil);
+                [utf8Check release];
+                if (!validUTF8) {
+                    [self handleDisconnectWithMessage:@"protocol_error_invalid_utf8" forGeneration:streamGen];
+                    return;
+                }
                 NSError *jsonErr = nil;
                 id obj = [NSJSONSerialization JSONObjectWithData:completePayload options:0 error:&jsonErr];
                 if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {

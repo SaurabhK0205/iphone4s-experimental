@@ -24,6 +24,29 @@ No web CRUD wrappers. Pure native Objective-C/C communicating directly over USB 
 
 ## 2. Quick Start
 
+### First-Time SSH Host-Key Enrollment
+`start_companion.sh` and `desk_companion.py` enforce `StrictHostKeyChecking=yes` against a dedicated `~/.ssh/iphone_known_hosts` file (override with `COMPANION_KNOWN_HOSTS` and `COMPANION_SSH_KEY`). Never trust a scanned key without verifying its fingerprint through a trusted local channel first:
+```bash
+# 1. Ensure the USB SSH forwarder is running for USB enrollment:
+iproxy 2222 22 &
+
+# 2. Scan the USB endpoint (and Wi-Fi endpoint if using Wi-Fi fallback) into a temporary file:
+ssh-keyscan -p 2222 127.0.0.1 > /tmp/iphone_host_keys.pub
+ssh-keyscan -p 22 192.168.0.158 >> /tmp/iphone_host_keys.pub
+ssh-keygen -lf /tmp/iphone_host_keys.pub
+
+# 3. On the iPhone itself (via local terminal / trusted device screen),
+#    verify the SHA256 fingerprint and public key in /etc/ssh/ssh_host_rsa_key.pub:
+#      ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
+# 4. Install ONLY the specific endpoint lines whose fingerprint matched the device key
+#    (replace VERIFIED_KEY_B64 with the exact verified base64 public key from the device):
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE/#\~\//$HOME/}"
+grep -F "VERIFIED_KEY_B64" /tmp/iphone_host_keys.pub > "$KNOWN_HOSTS_FILE"
+chmod 600 "$KNOWN_HOSTS_FILE"
+rm -f /tmp/iphone_host_keys.pub
+```
+
 ### Launch the Companion
 ```bash
 ./start_companion.sh
@@ -90,7 +113,16 @@ Modern macOS Xcode dropped ARMv7 and legacy Mach-O support. We solved this with:
 4. **Code Signing**: Jailbreak pseudo-codesigning via `ldid -S`.
 
 ### Edge Credential Provisioning
-Provision the device Edge credential at `/var/mobile/Library/Preferences/com.physicalagent.edge.plist` with `edge_token` (from the host `TARS_EDGE_TOKEN` environment variable; never hardcode the value in git) and `edge_url`, then set the same `TARS_EDGE_TOKEN` in the Cloudflare Worker environment.
+Provision the device Edge credential at `/var/mobile/Library/Preferences/com.physicalagent.edge.plist` with `edge_token` (from the host `TARS_EDGE_TOKEN` environment variable; never hardcode the value in git) and `edge_url`, then set the same `TARS_EDGE_TOKEN` in the Cloudflare Worker environment. Once provisioned, `PhysicalAgent.app` connects directly over Wi-Fi (`wss://`) to the Cloudflare Edge Worker (`TarsSession` Durable Object) for hands-free wake listening, STT, LLM reasoning, vision, and TTS voice playback without requiring the Mac host to stay plugged in.
+
+### Appliance Auto-Launch on Boot (Optional)
+Ensure the USB SSH forwarder (`iproxy 2222 22`, or `./start_companion.sh`) is running first, then stage and atomically install the `LaunchDaemon`:
+```bash
+SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" deploy/com.antigravity.physicalagent.autolaunch.plist root@127.0.0.1:/tmp/com.antigravity.physicalagent.autolaunch.plist.tmp
+ssh -i "$SSH_KEY" -p 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" root@127.0.0.1 "chmod 644 /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && chown root:wheel /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp && mv /tmp/com.antigravity.physicalagent.autolaunch.plist.tmp /Library/LaunchDaemons/com.antigravity.physicalagent.autolaunch.plist"
+```
 
 ### Build & Deploy Command
 ```bash
@@ -102,11 +134,13 @@ clang -target armv7-apple-ios6.0 \
   -framework CoreMedia -framework CoreVideo -framework CoreMotion \
   -framework Security \
   -Wl,-e,_start \
-  test_native/start.s PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
+  test_native/start.s PhysicalAgent/PAWakeBlowDetector.c PhysicalAgent/PACommandValidator.m PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
   -o PhysicalAgent/PhysicalAgent_raw
 
 python3 tools/fix_macho_ios6.py PhysicalAgent/PhysicalAgent_raw PhysicalAgent/PhysicalAgent
-scp -i ~/.ssh/id_rsa_iphone -P 2222 PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
-scp -i ~/.ssh/id_rsa_iphone -P 2222 PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
-ssh iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
+SSH_KEY="${COMPANION_SSH_KEY:-$HOME/.ssh/id_rsa_iphone}"
+KNOWN_HOSTS_FILE="${COMPANION_KNOWN_HOSTS:-$HOME/.ssh/iphone_known_hosts}"
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/PhysicalAgent root@127.0.0.1:/Applications/PhysicalAgent.app/PhysicalAgent
+scp -i "$SSH_KEY" -P 2222 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" PhysicalAgent/entitlements.xml root@127.0.0.1:/tmp/pa_entitlements.xml
+ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" iphone "chmod +x /Applications/PhysicalAgent.app/PhysicalAgent && ldid -S/tmp/pa_entitlements.xml /Applications/PhysicalAgent.app/PhysicalAgent && rm -f /tmp/pa_entitlements.xml && uiopen physicalagent://"
 ```

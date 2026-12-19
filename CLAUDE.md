@@ -18,7 +18,8 @@
 | **Toolchain** | Cross-Compiler Pipeline | Apple Clang (`-target armv7-apple-ios6.0`) with cleaned `iPhoneOS9.3.sdk`, Mach-O header patcher (`tools/fix_macho_ios6.py`) converting `LC_MAIN` (`0x80000028`) to `LC_UNIXTHREAD` (`0x5`), and `ldid -S` code signing. |
 | **Transport Layer** | Dual-Mode Network | **USB**: 480 Mbps 30-pin cable forwarded via `usbmuxd` (`iproxy 5555 5000` and `iproxy 2222 22`).<br>**Wi-Fi**: 2.4 GHz 802.11b/g/n connection directly over subnet (`192.168.0.158:5000` socket + port 22 SSH) with automatic transparent failover in host SDK. |
 | **Host Controller** | Python Companion SDK | Python 3.15 inside isolated project virtual environment ([`.venv/`](file:///Users/thismac/projects/found_iphone4s/.venv)). Provides `DeskCompanion` object-oriented API and interactive command shell (`desk_companion.py`). Automated launcher in `start_companion.sh`. |
-| **CI / PR Reviewers** | Multi-Model Gatekeepers | **CodeRabbit AI**, **Sourcery AI**, **Cubic AI**, **Qodo PR-Agent**, and **NVIDIA Nemotron 3 Ultra 550B Auditor** gate pull requests. Gemini Code Auditor is disabled since `53ff952` to preserve Gemini quota for the live companion; its script remains available for manual audits. Large diffs are split into per-file chunks of at most 300,000 characters and every chunk must be reviewed. |
+| **Cloud Edge Brain** | `cloudflare-edge/` | Cloudflare Workers + `TarsSession` Durable Object + KV store for standalone untethered Wi-Fi operation (`wss://`): STT cascade, multi-provider LLM cascade, vision inspection, and RIFF-normalized WAV/MP3 TTS synthesis. |
+| **CI / PR Reviewers** | Multi-Model Gatekeepers | **CodeRabbit AI**, **Sourcery AI**, **Cubic AI**, **Qodo PR-Agent**, and **Deep Reasoning Auditor** (`scripts/nemotron-pr-review.mjs`, prioritizing Groq `openai/gpt-oss-120b` / SambaNova with NVIDIA NIM / OpenRouter fallbacks) gate pull requests. Gemini Code Auditor is disabled since `53ff952` to preserve Gemini quota for the live companion; its script remains available for manual audits. Large diffs are split into per-file chunks (`28,000` chars in `nemotron-pr-review.mjs`) and every chunk must be reviewed. |
 
 ---
 
@@ -35,9 +36,9 @@
      1. **CodeRabbit AI** (`.coderabbit.yaml`)
      2. **Sourcery AI** and **Cubic AI** (hosted GitHub Apps)
      3. **Qodo PR-Agent** (`.github/workflows/pr-agent.yml`)
-     4. **NVIDIA Nemotron 3 Ultra 550B Auditor** (`scripts/nemotron-pr-review.mjs`)
+     4. **Deep Reasoning Auditor** (`scripts/nemotron-pr-review.mjs`, prioritizing `nvidia/nemotron-3-ultra-550b-a55b` on NVIDIA NIM and OpenRouter `:free` with `120b` fallbacks)
    - Gemini Code Auditor is disabled in CI to preserve quota for the live companion. `scripts/gemini-pr-review.mjs` can still be run manually.
-   - Both local auditor scripts split diffs above 300,000 characters into per-file chunks. Every chunk must receive a usable review; an unreviewed chunk fails closed.
+   - `scripts/nemotron-pr-review.mjs` splits diffs above `14,000` characters into per-file chunks (`scripts/gemini-pr-review.mjs` uses `300,000` characters). Every chunk must receive a usable review; an unreviewed chunk fails closed.
    - **Step 4 (Hardware Verification)**: Verify on physical iPhone 4S hardware over USB and Wi-Fi before merging to `staging`.
    - **Step 5 (Promotion to Main)**: Once verified healthy on `staging`, open a promotion PR from `staging` into `main`. The repository owner merges the promotion PR to update production `main`.
 3. **Anti-AI-Slop Standard**:
@@ -78,7 +79,7 @@ clang -target armv7-apple-ios6.0 \
   -framework CoreMedia -framework CoreVideo -framework CoreMotion \
   -framework Security \
   -Wl,-e,_start \
-  test_native/start.s PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
+  test_native/start.s PhysicalAgent/PAWakeBlowDetector.c PhysicalAgent/PACommandValidator.m PhysicalAgent/PAEdgeWebSocketClient.m PhysicalAgent/main.m \
   -o PhysicalAgent/PhysicalAgent_raw
 
 # 2. Patch Mach-O header (LC_MAIN -> LC_UNIXTHREAD)

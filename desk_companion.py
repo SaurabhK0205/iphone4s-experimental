@@ -71,11 +71,16 @@ class DeskCompanion:
         self.port = port
         self.ssh_port = ssh_port
         self.ssh_key = ssh_key or os.environ.get("COMPANION_SSH_KEY", os.path.expanduser("~/.ssh/id_rsa_iphone"))
-        self.strict_host_key_checking = strict_host_key_checking or os.environ.get("COMPANION_STRICT_HOST_KEY_CHECKING", "yes")
+        raw_strict = strict_host_key_checking if strict_host_key_checking is not None else os.environ.get("COMPANION_STRICT_HOST_KEY_CHECKING", "yes")
+        normalized_strict = str(raw_strict).strip().lower()
+        if normalized_strict != "yes":
+            raise ValueError(
+                f"Insecure StrictHostKeyChecking={raw_strict!r} is not permitted; only 'yes' is allowed."
+            )
+        self.strict_host_key_checking = "yes"
         default_known_hosts = os.path.expanduser("~/.ssh/iphone_known_hosts")
-        if not os.path.exists(default_known_hosts):
-            default_known_hosts = os.path.expanduser("~/.ssh/known_hosts")
-        self.known_hosts = known_hosts or os.environ.get("COMPANION_KNOWN_HOSTS", default_known_hosts)
+        raw_known_hosts = known_hosts if known_hosts is not None else os.environ.get("COMPANION_KNOWN_HOSTS", default_known_hosts)
+        self.known_hosts = os.path.expanduser(str(raw_known_hosts)) if raw_known_hosts else default_known_hosts
         self.auth_token = auth_token or os.environ.get("PHYSICAL_AGENT_AUTH_TOKEN")
         self._active_host = None
         self._active_port = None
@@ -119,9 +124,14 @@ class DeskCompanion:
         ssh_port = self._active_ssh_port if self._active_ssh_port else 2222
         key_path = self.ssh_key
 
-        if self.known_hosts:
-            if not os.path.exists(self.known_hosts):
-                return {"error": "known_hosts_missing", "details": f"Configured known_hosts file '{self.known_hosts}' does not exist"}
+        if not self.known_hosts or not os.path.exists(self.known_hosts):
+            return {
+                "error": "known_hosts_missing",
+                "details": (
+                    f"Configured known_hosts file '{self.known_hosts}' does not exist. "
+                    "Enroll the iPhone host key first via ssh-keyscan and verify its fingerprint."
+                ),
+            }
 
         scp_cmd = [
             "scp",
@@ -168,6 +178,15 @@ class DeskCompanion:
                         pass
                     return {"status": "ok", "local_file": local_path}
                 last_err = ret.stderr.decode("utf-8", errors="replace")
+                if "REMOTE HOST IDENTIFICATION HAS CHANGED" in last_err or "Host key verification failed" in last_err:
+                    _drop_partial()
+                    return {
+                        "error": "host_key_verification_failed",
+                        "details": (
+                            f"SSH host key verification failed for {ssh_host}:{ssh_port} using '{self.known_hosts}'. "
+                            f"Verify the device fingerprint before updating '{self.known_hosts}'. Raw: {last_err.strip()}"
+                        ),
+                    }
             except subprocess.TimeoutExpired:
                 last_err = f"SCP transfer timed out after {timeout} seconds"
             except Exception as e:
