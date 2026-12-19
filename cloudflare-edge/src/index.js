@@ -448,14 +448,17 @@ function concatWavBuffers(wavBuffers) {
 
 let groqOrpheusBlockedUntil = 0;
 
-async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
+async function synthesizeWithGroqOrpheus(env, text, voice = "troy", timeoutMs = 8000) {
   if (!env.GROQ_API_KEY || Date.now() < groqOrpheusBlockedUntil) return null;
   const chunks = splitSpeechChunks(text, 200);
   if (chunks.length === 0 || chunks.length > 3) return null;
+  const deadlineMs = Date.now() + Math.max(200, timeoutMs);
   try {
     const wavParts = [];
     let totalBytes = 0;
     for (const chunk of chunks) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 150) return null;
       const resp = await fetch("https://api.groq.com/openai/v1/audio/speech", {
         method: "POST",
         headers: {
@@ -469,7 +472,7 @@ async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
           input: chunk,
           response_format: "wav",
         }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(Math.min(8000, remainingMs)),
       });
       if (!resp.ok) {
         if (resp.status === 400 || resp.status === 403) {
@@ -493,8 +496,10 @@ async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
   }
 }
 
-async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
+async function synthesizeWithCloudflareTTS(env, text, model, speaker, timeoutMs = 6000) {
   if (!env.AI) return null;
+  const effectiveTimeoutMs = Math.max(200, Math.min(6000, timeoutMs));
+  let timerId = null;
   try {
     const res = await Promise.race([
       env.AI.run(model, {
@@ -503,7 +508,9 @@ async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
         encoding: "mp3",
         bit_rate: 48000,
       }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("cf_tts_timeout")), 6000)),
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error("cf_tts_timeout")), effectiveTimeoutMs);
+      }),
     ]);
     if (!res) return null;
     let bytes = null;
@@ -527,6 +534,8 @@ async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
     return { audio_b64: b64, format: "mp3", provider: model };
   } catch {
     return null;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
   }
 }
 
@@ -560,6 +569,8 @@ async function synthesizeWithGoogleTranslateTTS(text) {
     return { audio_b64: b64, format: "mp3", provider: "gtts-fallback" };
   } catch {
     return null;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
   }
 }
 
@@ -581,57 +592,49 @@ async function synthesizeSpeechB64(env, text, speaker = "draco") {
   const requested = typeof speaker === "string" ? speaker.trim().toLowerCase() : "draco";
   const maleSpeaker = MALE_VOICE_SPEAKERS.has(requested) ? requested : "draco";
   const ttsDeadlineMs = Date.now() + 9000;
-  const runTtsStep = async (fn) => {
-    const remainingMs = ttsDeadlineMs - Date.now();
-    if (remainingMs <= 150) return null;
-    let timerId = null;
-    try {
-      return await Promise.race([
-        fn(),
-        new Promise((resolve) => {
-          timerId = setTimeout(() => resolve(null), remainingMs);
-        }),
-      ]);
-    } finally {
-      if (timerId !== null) clearTimeout(timerId);
-    }
-  };
+  const budgetLeft = () => ttsDeadlineMs - Date.now();
 
   // Try requested male Groq Orpheus voice first when explicitly selected.
-  if (maleSpeaker === "daniel" || maleSpeaker === "troy") {
-    const orpheus = await runTtsStep(() => synthesizeWithGroqOrpheus(env, clean, maleSpeaker));
+  if ((maleSpeaker === "daniel" || maleSpeaker === "troy") && budgetLeft() > 200) {
+    const orpheus = await synthesizeWithGroqOrpheus(env, clean, maleSpeaker, budgetLeft());
     if (orpheus) return orpheus;
   }
 
   // Try requested male Aura-1 voice if selected.
-  if (maleSpeaker === "angus" || maleSpeaker === "orion") {
-    const aura1Pref = await runTtsStep(() => synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", maleSpeaker));
+  if ((maleSpeaker === "angus" || maleSpeaker === "orion") && budgetLeft() > 200) {
+    const aura1Pref = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", maleSpeaker, budgetLeft());
     if (aura1Pref) return aura1Pref;
   }
 
   // Primary male Deepgram Aura-2 chain (draco / hyperion), then male Aura-1 (orion / angus),
   // then male Groq Orpheus fallback. Never fall back to female Google Translate TTS.
   const aura2Primary = (maleSpeaker === "hyperion" || maleSpeaker === "draco") ? maleSpeaker : "draco";
-  const aura2 = await runTtsStep(() => synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", aura2Primary));
-  if (aura2) return aura2;
+  if (budgetLeft() > 200) {
+    const aura2 = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", aura2Primary, budgetLeft());
+    if (aura2) return aura2;
+  }
 
-  if (aura2Primary !== "draco") {
-    const aura2Draco = await runTtsStep(() => synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", "draco"));
+  if (aura2Primary !== "draco" && budgetLeft() > 200) {
+    const aura2Draco = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-2-en", "draco", budgetLeft());
     if (aura2Draco) return aura2Draco;
   }
 
-  const aura1Orion = await runTtsStep(() => synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", "orion"));
-  if (aura1Orion) return aura1Orion;
+  if (budgetLeft() > 200) {
+    const aura1Orion = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", "orion", budgetLeft());
+    if (aura1Orion) return aura1Orion;
+  }
 
-  const aura1Angus = await runTtsStep(() => synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", "angus"));
-  if (aura1Angus) return aura1Angus;
+  if (budgetLeft() > 200) {
+    const aura1Angus = await synthesizeWithCloudflareTTS(env, clean, "@cf/deepgram/aura-1", "angus", budgetLeft());
+    if (aura1Angus) return aura1Angus;
+  }
 
-  if (maleSpeaker !== "troy") {
-    const orpheusTroy = await runTtsStep(() => synthesizeWithGroqOrpheus(env, clean, "troy"));
+  if (maleSpeaker !== "troy" && budgetLeft() > 200) {
+    const orpheusTroy = await synthesizeWithGroqOrpheus(env, clean, "troy", budgetLeft());
     if (orpheusTroy) return orpheusTroy;
   }
-  if (maleSpeaker !== "daniel") {
-    const orpheusDaniel = await runTtsStep(() => synthesizeWithGroqOrpheus(env, clean, "daniel"));
+  if (maleSpeaker !== "daniel" && budgetLeft() > 200) {
+    const orpheusDaniel = await synthesizeWithGroqOrpheus(env, clean, "daniel", budgetLeft());
     if (orpheusDaniel) return orpheusDaniel;
   }
 
