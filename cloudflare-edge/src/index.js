@@ -36,7 +36,7 @@ const CONVERSATION_STATES = {
   CONVERSATION_TIMEOUT: "CONVERSATION_TIMEOUT",
 };
 
-const CONVERSATION_REPLY_WINDOW_MS = 25000;
+const CONVERSATION_REPLY_WINDOW_MS = 45000;
 const MALE_VOICE_SPEAKERS = new Set(["draco", "hyperion", "orion", "angus", "daniel", "troy"]);
 
 const PERSONALITY_KEYS = Object.keys(DEFAULT_PERSONALITY);
@@ -494,12 +494,15 @@ async function synthesizeWithGroqOrpheus(env, text, voice = "troy") {
 async function synthesizeWithCloudflareTTS(env, text, model, speaker) {
   if (!env.AI) return null;
   try {
-    const res = await env.AI.run(model, {
-      text,
-      speaker,
-      encoding: "mp3",
-      bit_rate: 48000,
-    });
+    const res = await Promise.race([
+      env.AI.run(model, {
+        text,
+        speaker,
+        encoding: "mp3",
+        bit_rate: 48000,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("cf_tts_timeout")), 6000)),
+    ]);
     if (!res) return null;
     let bytes = null;
     if (res instanceof Uint8Array) {
@@ -1320,40 +1323,54 @@ export class TarsSession extends DurableObject {
       const nowMs = Date.now();
       const eventName = typeof msg.event === "string" ? msg.event.trim().toLowerCase() : "";
       const isQuipRequest = msg.request_quip === true;
-      const cooldownKey = `${eventName}:${isQuipRequest ? "quip" : "state"}`;
-      const eventCooldownsMs = {
-        "mic_blow:state": 6000,
-        "mic_blow:quip": 6000,
-        "shake:state": 4000,
-        "shake:quip": 4000,
-        "obstruction:state": 4000,
-        "obstruction:quip": 4000,
-        "ignored_prompt:state": 15000,
-        "ignored_prompt:quip": 60000,
-        "spontaneous_roast:state": 60000,
-        "spontaneous_roast:quip": 60000,
+      const stateCooldownsMs = {
+        mic_blow: 6000,
+        shake: 4000,
+        obstruction: 4000,
+        ignored_prompt: 15000,
+        spontaneous_roast: 60000,
       };
-      const cooldownMs = eventCooldownsMs[cooldownKey] || 0;
+      const quipCooldownsMs = {
+        mic_blow: 6000,
+        shake: 4000,
+        obstruction: 4000,
+        ignored_prompt: 60000,
+        spontaneous_roast: 60000,
+      };
+      const stateCooldownMs = stateCooldownsMs[eventName] || 0;
+      const quipCooldownMs = isQuipRequest ? (quipCooldownsMs[eventName] || 0) : 0;
       let personality;
       let mood;
       let stats;
       let absenceSec;
       let updatedPersonality;
       let unknownEvent = false;
-      let throttled = false;
+      let stateThrottled = false;
+      let quipThrottled = false;
       const deltas = {};
 
       await this.ctx.blockConcurrencyWhile(async () => {
-        const cooldowns = (await this.ctx.storage.get("event_cooldowns")) || {};
-        const lastAt = cooldowns[cooldownKey] || 0;
-        if (cooldownMs > 0 && lastAt && (nowMs - lastAt) < cooldownMs) {
-          throttled = true;
+        const stateCooldowns = (await this.ctx.storage.get("event_state_cooldowns")) || {};
+        const quipCooldowns = (await this.ctx.storage.get("event_quip_cooldowns")) || {};
+        const lastStateAt = stateCooldowns[eventName] || 0;
+        const lastQuipAt = quipCooldowns[eventName] || 0;
+        stateThrottled = Boolean(stateCooldownMs > 0 && lastStateAt && (nowMs - lastStateAt) < stateCooldownMs);
+        quipThrottled = Boolean(isQuipRequest && quipCooldownMs > 0 && lastQuipAt && (nowMs - lastQuipAt) < quipCooldownMs);
+        if ((stateThrottled && !isQuipRequest) || (stateThrottled && quipThrottled)) {
           return;
         }
         ({ personality } = await loadIdentityStore(this.env, sessionId));
         mood = decayMood(await this.ctx.storage.get("mood"), personality, nowMs);
         stats = (await this.ctx.storage.get("interaction_stats")) || defaultInteractionStats(nowMs);
         absenceSec = Math.max(0, Math.round((nowMs - (stats.last_interaction_at || nowMs)) / 1000));
+        if (stateThrottled) {
+          updatedPersonality = personality;
+          if (isQuipRequest && !quipThrottled && quipCooldownMs > 0) {
+            quipCooldowns[eventName] = nowMs;
+            await this.ctx.storage.put("event_quip_cooldowns", quipCooldowns);
+          }
+          return;
+        }
 
         if (eventName === "shake") {
           stats.shake_count_total = (stats.shake_count_total || 0) + 1;
@@ -1411,20 +1428,26 @@ export class TarsSession extends DurableObject {
             // Keep the current personality when the write fails.
           }
         }
-        if (cooldownMs > 0) {
-          cooldowns[cooldownKey] = nowMs;
+        if (stateCooldownMs > 0) {
+          stateCooldowns[eventName] = nowMs;
+        }
+        if (isQuipRequest && !quipThrottled && quipCooldownMs > 0) {
+          quipCooldowns[eventName] = nowMs;
         }
         const puts = [
           this.ctx.storage.put("mood", mood),
           this.ctx.storage.put("interaction_stats", stats),
         ];
-        if (cooldownMs > 0) {
-          puts.push(this.ctx.storage.put("event_cooldowns", cooldowns));
+        if (stateCooldownMs > 0) {
+          puts.push(this.ctx.storage.put("event_state_cooldowns", stateCooldowns));
+        }
+        if (isQuipRequest && !quipThrottled && quipCooldownMs > 0) {
+          puts.push(this.ctx.storage.put("event_quip_cooldowns", quipCooldowns));
         }
         await Promise.all(puts);
       });
 
-      if (throttled) {
+      if ((stateThrottled && !isQuipRequest) || (stateThrottled && quipThrottled)) {
         try {
           ws.send(JSON.stringify({ type: "event_throttled", event: eventName }));
         } catch {
@@ -1438,7 +1461,7 @@ export class TarsSession extends DurableObject {
         return;
       }
 
-      if (msg.request_quip === true) {
+      if (msg.request_quip === true && !quipThrottled && (this._pendingTurns || 0) === 0) {
         const eventIdentity = await loadIdentityStore(this.env, sessionId);
         const quipPrompts = {
           shake: mood.annoyance >= 45
@@ -1516,6 +1539,20 @@ export class TarsSession extends DurableObject {
                 console.warn(`[event:${eventName}] TTS failed:`, ttsErr?.message || ttsErr);
               }
             }
+            if ((this._pendingTurns || 0) > 0) {
+              return;
+            }
+            const eventConvState = quipResult.action.expect_reply
+              ? {
+                  state: CONVERSATION_STATES.AWAITING_USER_REPLY,
+                  awaiting_reply_until: Date.now() + CONVERSATION_REPLY_WINDOW_MS,
+                  updated_at: Date.now(),
+                  last_turn_id: null,
+                }
+              : null;
+            if (eventConvState) {
+              await this.ctx.storage.put("conversation_state", eventConvState);
+            }
             try {
               ws.send(
                 JSON.stringify({
@@ -1523,6 +1560,7 @@ export class TarsSession extends DurableObject {
                   transcript: `[event:${eventName}]`,
                   action: quipResult.action,
                   provider: quipResult.provider,
+                  ...(eventConvState ? { conversation_state: eventConvState.state, expect_reply: true } : {}),
                   personality: updatedPersonality,
                   mood,
                   preferences: eventIdentity.preferences,
@@ -1604,25 +1642,47 @@ export class TarsSession extends DurableObject {
     }
 
     if (msgType === "clear_history") {
-      const epoch = ((await this.ctx.storage.get("history_epoch")) || 0) + 1;
-      await this.ctx.storage.put("history_epoch", epoch);
-      await this.ctx.storage.delete("history");
-      await this.ctx.storage.put("conversation_state", {
-        state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
-        awaiting_reply_until: 0,
-        updated_at: Date.now(),
-        last_turn_id: null,
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const epoch = ((await this.ctx.storage.get("history_epoch")) || 0) + 1;
+        await this.ctx.storage.put("history_epoch", epoch);
+        await this.ctx.storage.delete("history");
+        await this.ctx.storage.put("conversation_state", {
+          state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+          awaiting_reply_until: 0,
+          updated_at: Date.now(),
+          last_turn_id: null,
+          recent_turn_ids: [],
+        });
       });
       ws.send(JSON.stringify({ type: "history_cleared", conversation_state: CONVERSATION_STATES.IDLE_WAKE_LISTENING }));
       return;
     }
 
+    if (msgType === "conversation_interrupted") {
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const prevConv = (await this.ctx.storage.get("conversation_state")) || {};
+        await this.ctx.storage.put("conversation_state", {
+          state: CONVERSATION_STATES.AWAITING_USER_REPLY,
+          awaiting_reply_until: Date.now() + CONVERSATION_REPLY_WINDOW_MS,
+          updated_at: Date.now(),
+          last_turn_id: prevConv.last_turn_id || null,
+          recent_turn_ids: Array.isArray(prevConv.recent_turn_ids) ? prevConv.recent_turn_ids : [],
+        });
+      });
+      ws.send(JSON.stringify({ type: "conversation_state", state: CONVERSATION_STATES.AWAITING_USER_REPLY }));
+      return;
+    }
+
     if (msgType === "conversation_timeout") {
-      await this.ctx.storage.put("conversation_state", {
-        state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
-        awaiting_reply_until: 0,
-        updated_at: Date.now(),
-        last_turn_id: null,
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const prevConv = (await this.ctx.storage.get("conversation_state")) || {};
+        await this.ctx.storage.put("conversation_state", {
+          state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+          awaiting_reply_until: 0,
+          updated_at: Date.now(),
+          last_turn_id: prevConv.last_turn_id || null,
+          recent_turn_ids: Array.isArray(prevConv.recent_turn_ids) ? prevConv.recent_turn_ids : [],
+        });
       });
       ws.send(JSON.stringify({ type: "conversation_state", state: CONVERSATION_STATES.IDLE_WAKE_LISTENING }));
       return;
@@ -1663,18 +1723,35 @@ export class TarsSession extends DurableObject {
 
           const turnId = typeof msg.turn_id === "string" && msg.turn_id.trim() ? msg.turn_id.trim().slice(0, 64) : null;
           const convNowMs = Date.now();
-          const storedConv = (await this.ctx.storage.get("conversation_state")) || {
-            state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
-            awaiting_reply_until: 0,
-            updated_at: convNowMs,
-            last_turn_id: null,
-          };
-          if (turnId && storedConv.last_turn_id === turnId) {
+          const { duplicateTurn, awaitingReply } = await this.ctx.blockConcurrencyWhile(async () => {
+            const sc = (await this.ctx.storage.get("conversation_state")) || {
+              state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+              awaiting_reply_until: 0,
+              updated_at: convNowMs,
+              last_turn_id: null,
+              recent_turn_ids: [],
+            };
+            const recentIds = Array.isArray(sc.recent_turn_ids) ? sc.recent_turn_ids : [];
+            if (turnId && (sc.last_turn_id === turnId || recentIds.includes(turnId))) {
+              return { duplicateTurn: true, awaitingReply: false };
+            }
+            if (turnId) {
+              const nextIds = [...recentIds, turnId].slice(-16);
+              await this.ctx.storage.put("conversation_state", {
+                ...sc,
+                last_turn_id: turnId,
+                recent_turn_ids: nextIds,
+                updated_at: convNowMs,
+              });
+            }
+            const isAwaiting = sc.state === CONVERSATION_STATES.AWAITING_USER_REPLY &&
+              (convNowMs <= (sc.awaiting_reply_until || 0) || msg.conversation_active === true);
+            return { duplicateTurn: false, awaitingReply: isAwaiting };
+          });
+          if (duplicateTurn) {
             safeSend({ type: "duplicate_turn_ignored", turn_id: turnId });
             return;
           }
-          const awaitingReply = storedConv.state === CONVERSATION_STATES.AWAITING_USER_REPLY &&
-            convNowMs <= (storedConv.awaiting_reply_until || 0);
 
           let sttMs = 0;
           if (!transcript && audioB64) {
@@ -1689,15 +1766,17 @@ export class TarsSession extends DurableObject {
           }
 
           if (wakeCheck && !awaitingReply && !matchesTarsWakePhrase(transcript)) {
-            const timedOut = storedConv.state === CONVERSATION_STATES.AWAITING_USER_REPLY;
-            if (timedOut) {
-              await this.ctx.storage.put("conversation_state", {
-                state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
-                awaiting_reply_until: 0,
-                updated_at: Date.now(),
-                last_turn_id: storedConv.last_turn_id || null,
-              });
-            }
+            await this.ctx.blockConcurrencyWhile(async () => {
+              const sc = (await this.ctx.storage.get("conversation_state")) || {};
+              if (sc.state === CONVERSATION_STATES.AWAITING_USER_REPLY) {
+                await this.ctx.storage.put("conversation_state", {
+                  ...sc,
+                  state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
+                  awaiting_reply_until: 0,
+                  updated_at: Date.now(),
+                });
+              }
+            });
             safeSend({
               type: "wake_ignored",
               transcript: transcript || "",
@@ -1897,20 +1976,26 @@ export class TarsSession extends DurableObject {
           }
         }
         const ttsMs = shouldTts ? (Date.now() - ttsStartMs) : 0;
+        const postEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
+        const latestConv = (await this.ctx.storage.get("conversation_state")) || {};
         const nextConvState = result.action.expect_reply
           ? {
               state: CONVERSATION_STATES.AWAITING_USER_REPLY,
               awaiting_reply_until: Date.now() + CONVERSATION_REPLY_WINDOW_MS,
               updated_at: Date.now(),
-              last_turn_id: turnId,
+              last_turn_id: turnId || latestConv.last_turn_id || null,
+              recent_turn_ids: Array.isArray(latestConv.recent_turn_ids) ? latestConv.recent_turn_ids : [],
             }
           : {
               state: CONVERSATION_STATES.IDLE_WAKE_LISTENING,
               awaiting_reply_until: 0,
               updated_at: Date.now(),
-              last_turn_id: turnId,
+              last_turn_id: turnId || latestConv.last_turn_id || null,
+              recent_turn_ids: Array.isArray(latestConv.recent_turn_ids) ? latestConv.recent_turn_ids : [],
             };
-        await this.ctx.storage.put("conversation_state", nextConvState);
+        if (postEpoch === startEpoch) {
+          await this.ctx.storage.put("conversation_state", nextConvState);
+        }
 
         safeSend({
           type: "action",

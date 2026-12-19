@@ -1275,6 +1275,8 @@ static volatile int32_t s_activeProximityGen = 0;
     NSTimeInterval _awaitingReplyUntil;
     NSTimeInterval _suppressWakeUntil;
     BOOL _pendingExpectReply;
+    BOOL _wakeUtteranceWasAwaitingReply;
+    NSString *_launchTurnPrefix;
     NSUInteger _turnCounter;
     NSTimeInterval _lastCriticalAlertTime;
     NSString *_lastCriticalAlertType;
@@ -1658,6 +1660,8 @@ typedef enum {
     _awaitingReplyUntil = 0.0;
     _suppressWakeUntil = 0.0;
     _pendingExpectReply = NO;
+    _wakeUtteranceWasAwaitingReply = NO;
+    _launchTurnPrefix = [[NSString stringWithFormat:@"%08x", (unsigned int)arc4random()] copy];
     _turnCounter = 0;
     _lastCriticalAlertTime = 0.0;
     _lastCriticalAlertType = nil;
@@ -2397,9 +2401,17 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 
 - (void)handleSingleTap:(UITapGestureRecognizer *)gesture {
     [self registerUserActivityWithReason:@"screen_touch"];
+    if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+        [self playSoundNamed:@"tink"];
+        _vadAutoStopEnabled = NO;
+        [_audioRecorder stop];
+        return;
+    }
     if (_isSpeaking || (_audioPlayer && [_audioPlayer isPlaying])) {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
         [self playSoundNamed:@"tink"];
+        ++_edgeTtsSeq;
         if (_audioPlayer && [_audioPlayer isPlaying]) {
             [_audioPlayer stop];
             _audioPlayer.delegate = nil;
@@ -2412,15 +2424,11 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
         _suppressWakeUntil = 0.0;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
+        if (_edgeClient && _edgeClient.isConnected) {
+            [_edgeClient sendJSON:@{ @"type": @"conversation_interrupted" }];
+        }
         [self setStatusTitle:@"TARS // INTERRUPTED" subtitle:@"Listening for your reply..."];
         [self scheduleWakeListenerRestart:0.15];
-        return;
-    }
-    if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-        [self playSoundNamed:@"tink"];
-        _vadAutoStopEnabled = NO;
-        [_audioRecorder stop];
         return;
     }
     CGPoint pt = [gesture locationInView:self.view];
@@ -3823,18 +3831,22 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 #pragma mark - AVAudioPlayerDelegate
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    if (_audioPlayer != player) {
+        return;
+    }
     if (_micMeterTimer) {
         [_micMeterTimer invalidate];
         _micMeterTimer = nil;
     }
     [self setSpeaking:NO];
     _suppressWakeUntil = CACurrentMediaTime() + 0.6;
-    if (_pendingExpectReply) {
+    if (flag && _pendingExpectReply) {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
         [self setStatusTitle:@"TARS // AWAITING REPLY" subtitle:@"Listening for your reply..."];
     } else {
+        _pendingExpectReply = NO;
         _conversationState = PAConvStateIdleWakeListening;
         _awaitingReplyUntil = 0.0;
         [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
@@ -4698,6 +4710,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             _wakeSpeechSampleCount = 0;
             _wakeActiveVoiceSamples = 0;
             _wakePeakSpeechDB = -96.0f;
+            _conversationState = (now <= _awaitingReplyUntil) ? PAConvStateAwaitingUserReply : PAConvStateIdleWakeListening;
         }
         _wakeRingFilled = 0;
         _wakeRingWritePos = 0;
@@ -4731,6 +4744,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if (!_wakeSpeechActive) {
         if (dbfs >= onsetDB) {
             _wakeSpeechActive = YES;
+            _wakeUtteranceWasAwaitingReply = (_conversationState == PAConvStateAwaitingUserReply && now <= _awaitingReplyUntil);
             _conversationState = PAConvStateUserSpeaking;
             _wakeLastVoiceTime = now;
             _wakePeakSpeechDB = dbfs;
@@ -4771,6 +4785,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
         if (activeVoiceSamples < kWakeMinVoicedSamples) {
             NSLog(@"[Wake] Dropped short transient (%lu voiced samples)", (unsigned long)activeVoiceSamples);
+            _conversationState = (_wakeUtteranceWasAwaitingReply && now <= _awaitingReplyUntil)
+                ? PAConvStateAwaitingUserReply
+                : PAConvStateIdleWakeListening;
+            _wakeUtteranceWasAwaitingReply = NO;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setWakeListeningVisualState:NO levelDB:-60.0f];
             });
@@ -4873,6 +4891,9 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeResponseTimer = nil;
     NSLog(@"[Wake] Response timeout; resetting listener");
     [self clearWakeInFlight];
+    _conversationState = PAConvStateIdleWakeListening;
+    _awaitingReplyUntil = 0.0;
+    _pendingExpectReply = NO;
     [self setWakeListeningVisualState:NO levelDB:-60.0f];
     [self scheduleWakeListenerRestart:0.4];
 }
@@ -4886,10 +4907,14 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     [self stopWakeListener];
 
     _wakeUtteranceInFlight = YES;
-    BOOL wasAwaitingReply = (_conversationState == PAConvStateAwaitingUserReply && CACurrentMediaTime() <= _awaitingReplyUntil);
+    BOOL wasAwaitingReply = (_wakeUtteranceWasAwaitingReply && CACurrentMediaTime() <= _awaitingReplyUntil);
+    _wakeUtteranceWasAwaitingReply = NO;
     _conversationState = PAConvStateProcessing;
     NSUInteger sendWakeGen = _wakeGen;
-    NSString *turnId = [NSString stringWithFormat:@"ios-%lu-%lu", (unsigned long)_edgeSessionGen, (unsigned long)(++_turnCounter)];
+    NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
+                        (_launchTurnPrefix ? _launchTurnPrefix : @"0"),
+                        (unsigned long)_edgeSessionGen,
+                        (unsigned long)(++_turnCounter)];
 
     if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
         _statusSubtitleLabel.text = wasAwaitingReply ? @"Processing reply..." : @"Checking wake phrase...";
@@ -5103,7 +5128,6 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if ([fm copyItemAtPath:tmpPath toPath:destPath error:nil]) {
         [fm removeItemAtPath:tmpPath error:nil];
         [_lastCapturedPhotoPath release];
-    [_lastCriticalAlertType release];
         _lastCapturedPhotoPath = [destPath copy];
         NSArray *files = [[fm contentsOfDirectoryAtPath:capDir error:nil] sortedArrayUsingSelector:@selector(compare:)];
         if ([files count] > 30) {
@@ -5393,6 +5417,9 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"error"]) {
         [self clearWakeInFlight];
+        _conversationState = PAConvStateIdleWakeListening;
+        _awaitingReplyUntil = 0.0;
+        _pendingExpectReply = NO;
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
@@ -5510,9 +5537,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         return;
                     }
                     [[NSFileManager defaultManager] removeItemAtPath:ttsPath error:nil];
+                    NSUInteger fallbackSeq = targetSeq;
                     [self setSpeaking:YES];
                     [self playSoundNamed:@"chirp"];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (fallbackSeq != self->_edgeTtsSeq) return;
                         [self setSpeaking:NO];
                         self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
                         if (self->_pendingExpectReply) {
@@ -5529,9 +5558,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             });
         } else if (!willInspectCapture) {
             NSLog(@"[TTS] Empty tts_audio_b64 from edge (provider=%@); playing chirp fallback", ttsProvider);
+            NSUInteger fallbackSeq = ++_edgeTtsSeq;
             [self setSpeaking:YES];
             [self playSoundNamed:@"chirp"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (fallbackSeq != self->_edgeTtsSeq) return;
                 [self setSpeaking:NO];
                 self->_suppressWakeUntil = CACurrentMediaTime() + 0.6;
                 if (self->_pendingExpectReply) {
@@ -5814,8 +5845,11 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     [_lastRearSnapshotPath release];
     _lastRearSnapshotPath = nil;
     [_lastCapturedPhotoPath release];
-    [_lastCriticalAlertType release];
     _lastCapturedPhotoPath = nil;
+    [_lastCriticalAlertType release];
+    _lastCriticalAlertType = nil;
+    [_launchTurnPrefix release];
+    _launchTurnPrefix = nil;
     if (_audioTimeoutTimer) {
         [_audioTimeoutTimer invalidate];
         _audioTimeoutTimer = nil;
