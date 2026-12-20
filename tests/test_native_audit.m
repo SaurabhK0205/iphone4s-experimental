@@ -488,6 +488,409 @@ static void testCommandValidator(void) {
     ASSERT_TRUE(PAValidateCommandPayload(parsedNum, &err, &details) == nil, "NSJSONSerialization number 1 rejected as boolean");
 }
 
+// ---------------------------------------------------------------------------
+// Priority 5: PAWakeSpeechGate Tests (12 deterministic scenarios)
+// ---------------------------------------------------------------------------
+static PAMicBlowMetrics makeGateMetrics(float dbfs, float zcrRatio) {
+    PAMicBlowMetrics m = { dbfs, 0.0f, zcrRatio };
+    return m;
+}
+
+static void testWakeSpeechGate(void) {
+    const uint32_t bufSamples = 1600;
+    const uint32_t minSamples = 4800;
+    const uint32_t minStreak = kWakeMinConsecutiveSpeechBuffers;
+    const float holdDB = -38.0f;
+    const char *reason = NULL;
+
+    // 1. Single impulse followed by silence
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-14.0f, 0.12f), bufSamples);
+        for (int i = 0; i < 10; i++) {
+            PAWakeSpeechGateStep(&s, makeGateMetrics(-54.0f, 0.15f), holdDB, bufSamples);
+        }
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "1. single impulse followed by silence must be rejected");
+        ASSERT_TRUE(strcmp(reason, "short_duration_and_low_streak") == 0,
+                    "1. rejection reason should note short duration and low streak");
+    }
+
+    // 2. Impulse followed by reverberation (reverb decays below hold or lasts < 3 consecutive)
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-15.0f, 0.08f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-32.0f, 0.09f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-40.0f, 0.10f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-37.0f, 0.02f), holdDB, bufSamples);
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "2. impulse plus brief reverb must be rejected");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 2,
+                    "2. max consecutive streak must remain 2");
+    }
+
+    // 3. Three separate taps within one second (4800 samples total, non-consecutive)
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-18.0f, 0.10f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-52.0f, 0.15f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-18.0f, 0.10f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-52.0f, 0.15f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-18.0f, 0.10f), holdDB, bufSamples);
+        ASSERT_TRUE(s.activeVoiceSamples == 4800, "3. three taps accumulate 4800 active samples");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 1, "3. three separated taps have maxStreak=1");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "3. three separate taps must be rejected");
+        ASSERT_TRUE(strcmp(reason, "insufficient_consecutive_speech") == 0,
+                    "3. rejection reason should be insufficient_consecutive_speech");
+    }
+
+    // 4. Low-ZCR desk rumble (tested via PAMicBlowAnalyzeSamples + gate)
+    {
+        int16_t rumbleBuf[1600];
+        fillSineSamples(rumbleBuf, 1600, 12000.0, 90.0, 16000.0); // zcrRatio ~ 0.011 < 0.025
+        PAMicBlowMetrics rumbleMetrics = PAMicBlowAnalyzeSamples(rumbleBuf, 1600);
+        ASSERT_TRUE(rumbleMetrics.zcrRatio < kWakeSpeechZcrMin,
+                    "4. 90 Hz rumble must fall below kWakeSpeechZcrMin");
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, rumbleMetrics, bufSamples);
+        for (int i = 0; i < 4; i++) {
+            PAWakeSpeechGateStep(&s, rumbleMetrics, holdDB, bufSamples);
+        }
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 0, "4. low-ZCR rumble builds 0 speech streak");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "4. low-ZCR desk rumble must be rejected");
+    }
+
+    // 5. High-ZCR finger snap (tested via PAMicBlowAnalyzeSamples + gate)
+    {
+        int16_t snapBuf[1600];
+        fillSineSamples(snapBuf, 1600, 12000.0, 4800.0, 16000.0); // zcrRatio ~ 0.60 > 0.42
+        PAMicBlowMetrics snapMetrics = PAMicBlowAnalyzeSamples(snapBuf, 1600);
+        ASSERT_TRUE(snapMetrics.zcrRatio > kWakeSpeechZcrMax,
+                    "5. 4.8 kHz snap must exceed kWakeSpeechZcrMax");
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, snapMetrics, bufSamples);
+        for (int i = 0; i < 3; i++) {
+            PAWakeSpeechGateStep(&s, snapMetrics, holdDB, bufSamples);
+        }
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 0, "5. high-ZCR snap builds 0 speech streak");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "5. high-ZCR finger snap must be rejected");
+    }
+
+    // 6. Continuous synthetic speech (400 Hz voiced envelope via PAMicBlowAnalyzeSamples)
+    {
+        int16_t speechBuf[1600];
+        fillSineSamples(speechBuf, 1600, 9000.0, 400.0, 16000.0); // zcrRatio ~ 0.05 in [0.025, 0.42]
+        PAMicBlowMetrics speechMetrics = PAMicBlowAnalyzeSamples(speechBuf, 1600);
+        ASSERT_TRUE(speechMetrics.zcrRatio >= kWakeSpeechZcrMin && speechMetrics.zcrRatio <= kWakeSpeechZcrMax,
+                    "6. 400 Hz synthetic speech must fall inside ZCR band");
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, speechMetrics, bufSamples);
+        PAWakeSpeechGateStep(&s, speechMetrics, holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, speechMetrics, holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, speechMetrics, holdDB, bufSamples);
+        ASSERT_TRUE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                    "6. continuous synthetic speech must be accepted");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 4, "6. continuous speech maxStreak=4");
+    }
+
+    // 7. Speech interrupted by a short pause ("Hey" ... "TARS")
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-22.0f, 0.14f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-20.0f, 0.16f), holdDB, bufSamples); // "Hey" (2)
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-52.0f, 0.15f), holdDB, bufSamples); // 100ms pause (resets)
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-52.0f, 0.15f), holdDB, bufSamples); // 200ms pause
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-21.0f, 0.11f), holdDB, bufSamples); // "TA-" (1)
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-19.0f, 0.13f), holdDB, bufSamples); // "-AR-" (2)
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-23.0f, 0.18f), holdDB, bufSamples); // "-RS" (3)
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 3, "7. second word reaches consecutive streak 3");
+        ASSERT_TRUE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                    "7. speech with short pause between words must be accepted");
+    }
+
+    // 8. Breath-like onset followed by voiced speech
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-26.0f, 0.55f), bufSamples); // breathy "H" onset
+        ASSERT_TRUE(s.consecutiveSpeechBuffers == 0, "8. breathy onset starts with streak=0");
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-20.0f, 0.11f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-19.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-21.0f, 0.13f), holdDB, bufSamples);
+        ASSERT_TRUE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                    "8. breath-like onset followed by 3 voiced buffers must be accepted");
+    }
+
+    // 9. High-ZCR sibilant after qualifying voiced speech
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-20.0f, 0.11f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-19.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-20.0f, 0.14f), holdDB, bufSamples);
+        PAWakeSpeechGateStepResult sib1 = PAWakeSpeechGateStep(&s, makeGateMetrics(-28.0f, 0.62f), holdDB, bufSamples);
+        PAWakeSpeechGateStepResult sib2 = PAWakeSpeechGateStep(&s, makeGateMetrics(-30.0f, 0.65f), holdDB, bufSamples);
+        ASSERT_TRUE(sib1.isEnergyActive && sib2.isEnergyActive,
+                    "9. sibilants remain energy-active for hangover preservation");
+        ASSERT_TRUE(s.consecutiveSpeechBuffers == 0, "9. sibilant resets current streak");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 3, "9. maxStreak preserved across trailing sibilant");
+        ASSERT_TRUE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                    "9. qualifying voiced speech followed by sibilant must be accepted");
+    }
+
+    // 10. Recovery after a non-qualifying buffer
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-20.0f, 0.12f), bufSamples);
+        PAWakeSpeechGateStepResult drop = PAWakeSpeechGateStep(&s, makeGateMetrics(-20.0f, 0.70f), holdDB, bufSamples);
+        ASSERT_TRUE(drop.consecutiveSpeechBuffers == 0, "10. non-qualifying buffer resets streak to 0");
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-21.0f, 0.11f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-22.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-21.0f, 0.13f), holdDB, bufSamples);
+        ASSERT_TRUE(s.consecutiveSpeechBuffers == 3 && s.maxConsecutiveSpeechBuffers == 3,
+                    "10. gate recovers after non-qualifying buffer");
+        ASSERT_TRUE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                    "10. recovered speech must be accepted");
+    }
+
+    // 11. Correct maximum-streak tracking (peak 4, then gap, then 2)
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-20.0f, 0.12f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-19.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-18.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-20.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-55.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-22.0f, 0.12f), holdDB, bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-23.0f, 0.12f), holdDB, bufSamples);
+        ASSERT_TRUE(s.consecutiveSpeechBuffers == 2, "11. current streak reflects trailing 2 buffers");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 4, "11. max streak retains peak of 4");
+        ASSERT_TRUE(fabsf(s.peakDBFS - (-18.0f)) < 0.01f, "11. peakDBFS tracks loudest buffer");
+    }
+
+    // 12. Rejection when total duration is sufficient (>= 4800) but maximum streak < 3
+    {
+        PAWakeSpeechGateState s;
+        PAWakeSpeechGateOnset(&s, makeGateMetrics(-22.0f, 0.12f), bufSamples);
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-22.0f, 0.12f), holdDB, bufSamples); // streak=2
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-55.0f, 0.12f), holdDB, bufSamples); // reset=0
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-22.0f, 0.12f), holdDB, bufSamples); // streak=1
+        PAWakeSpeechGateStep(&s, makeGateMetrics(-22.0f, 0.12f), holdDB, bufSamples); // streak=2
+        ASSERT_TRUE(s.activeVoiceSamples == 6400, "12. activeVoiceSamples=6400 exceeds 4800");
+        ASSERT_TRUE(s.maxConsecutiveSpeechBuffers == 2, "12. maxConsecutiveSpeechBuffers=2");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&s, minSamples, minStreak, &reason),
+                     "12. sufficient duration with maxStreak < 3 must be rejected");
+        ASSERT_TRUE(strcmp(reason, "insufficient_consecutive_speech") == 0,
+                    "12. rejection reason must be insufficient_consecutive_speech");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Priority 6: ObsidianStandby Wake Policy & Late-Response Gate Tests
+// ---------------------------------------------------------------------------
+static void testStandbyWakePolicy(void) {
+    // 1. desk_knock does not request spoken absence_return
+    ASSERT_TRUE(PAWakeClassifyIntent("desk_knock") == PAWakeIntentPassive,
+                "1. desk_knock must classify as passive");
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("desk_knock"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "1. desk_knock must not request absence_return");
+
+    // 2. proximity_hover does not request spoken absence_return
+    ASSERT_TRUE(PAWakeClassifyIntent("proximity_hover") == PAWakeIntentPassive,
+                "2. proximity_hover must classify as passive");
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("proximity_hover"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "2. proximity_hover must not request absence_return");
+
+    // 3. Passive motion / non-user reasons do not request spoken absence_return
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("motion_shake"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "3. motion_shake must not request absence_return");
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("mic_blow"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "3. mic_blow must not request absence_return");
+
+    // 4. Unknown / NULL / empty wake reasons fail closed
+    ASSERT_TRUE(PAWakeClassifyIntent(NULL) == PAWakeIntentPassive, "4. NULL reason fails closed");
+    ASSERT_TRUE(PAWakeClassifyIntent("") == PAWakeIntentPassive, "4. empty reason fails closed");
+    ASSERT_TRUE(PAWakeClassifyIntent("unknown_sensor") == PAWakeIntentPassive, "4. unknown reason fails closed");
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("unknown_sensor"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "4. unknown wake reason must not request absence_return");
+
+    // 5. Intentional screen_touch / foreground after >= 1800s can request absence_return
+    ASSERT_TRUE(PAWakeClassifyIntent("screen_touch") == PAWakeIntentIntentional,
+                "5. screen_touch must classify as intentional");
+    ASSERT_TRUE(PAWakeClassifyIntent("foreground") == PAWakeIntentIntentional,
+                "5. foreground must classify as intentional");
+    ASSERT_TRUE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("screen_touch"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                "5. intentional screen_touch after >=1800s requests absence_return");
+
+    // 6. Intentional wake before 1800s does not request absence_return
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("screen_touch"), 1000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "6. intentional wake before 1800s must not request absence_return");
+
+    // 7. Cooldown blocks repeated absence_return within 1800s
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("screen_touch"), 5000.0, 100.0, 4000.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "7. cooldown within 1800s must block repeated absence_return");
+    ASSERT_TRUE(PAWakeShouldEmitAbsenceReturn(true, PAWakeClassifyIntent("screen_touch"), 6000.0, 100.0, 4000.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                "7. absence_return allowed again after 1800s cooldown");
+
+    // 8. Non-standby active state does not emit absence_return
+    ASSERT_FALSE(PAWakeShouldEmitAbsenceReturn(false, PAWakeClassifyIntent("screen_touch"), 5000.0, 100.0, 0.0, kWakeAbsenceMinSeconds, kWakeAbsenceCooldownSeconds),
+                 "8. active->active transition must not emit absence_return");
+}
+
+static void testTurnResponseGate(void) {
+    PATurnResponseGate gate;
+    const char *reason = NULL;
+    PATurnResponseGateReset(&gate, 1);
+
+    // 1. Response arriving before timeout plays normally
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-1");
+    ASSERT_TRUE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-1", &reason),
+                "1. timely response for active turn must be accepted");
+
+    // 2. Response arriving after timeout is rejected
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-2");
+    PATurnResponseGateOnTimeout(&gate);
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-2", &reason),
+                 "2. response arriving after timeout must be rejected");
+    ASSERT_TRUE(strcmp(reason, "no_pending_turn_or_timed_out") == 0,
+                "2. rejection reason must indicate timeout/no pending turn");
+
+    // 3. Old response arriving during a newer turn is rejected
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-3");
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-4");
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-3", &reason),
+                 "3. older turn_id arriving during newer turn must be rejected");
+    ASSERT_TRUE(strcmp(reason, "turn_id_mismatch") == 0,
+                "3. rejection reason must be turn_id_mismatch");
+
+    // 5. Valid new response still plays
+    ASSERT_TRUE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-4", &reason),
+                "5. valid newer turn_id must be accepted");
+
+    // 4. Explicit termination invalidates pending response playback
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-5");
+    PATurnResponseGateOnExplicitEnd(&gate);
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-5", &reason),
+                 "4. explicit termination must invalidate pending turn response");
+
+    // 6. Session reconnect invalidates stale responses
+    PATurnResponseGateOnTurnStart(&gate, 1, "ios-1-6");
+    PATurnResponseGateOnReconnect(&gate, 2);
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&gate, 1, false, "ios-1-6", &reason),
+                 "6. response from old sessionGen must be rejected after reconnect");
+    ASSERT_TRUE(strcmp(reason, "session_mismatch") == 0,
+                "6. rejection reason must be session_mismatch");
+}
+
+static void testAmbientIdleDimmingAndContracts(void) {
+    // Pure C dimming helper bounds
+    float d1 = PAAmbientIdleDimmedBrightness(1.0f);
+    float d2 = PAAmbientIdleDimmedBrightness(0.2f);
+    float d3 = PAAmbientIdleDimmedBrightness(NAN);
+    float d4 = PAAmbientIdleDimmedBrightness(0.0f);
+    ASSERT_TRUE(fabsf(d1 - 0.20f) < 0.001f, "1.0 active brightness dims to 0.20");
+    ASSERT_TRUE(fabsf(d2 - 0.08f) < 0.001f, "low active brightness clamps to >=0.08");
+    ASSERT_TRUE(fabsf(d3 - 0.17f) < 0.001f, "NaN falls back to 0.85 * 0.20 = 0.17");
+    ASSERT_TRUE(fabsf(d4 - 0.0f) < 0.001f, "0.0 dark screen remains 0.0 in AmbientIdle");
+
+    // Absence & cooldown constants remain 1800s
+    ASSERT_TRUE(fabs(kWakeAbsenceMinSeconds - 1800.0) < 0.001, "absence threshold remains 1800s");
+    ASSERT_TRUE(fabs(kWakeAbsenceCooldownSeconds - 1800.0) < 0.001, "cooldown remains 1800s");
+
+    // Source contracts on PhysicalAgent/main.m
+    NSError *err = nil;
+    NSString *mainSrc = [NSString stringWithContentsOfFile:@"PhysicalAgent/main.m" encoding:NSUTF8StringEncoding error:&err];
+    ASSERT_TRUE(mainSrc != nil && err == nil, "main.m readable for contract audit");
+    if (mainSrc) {
+        ASSERT_TRUE([mainSrc rangeOfString:@"[Touch] touchesBegan"].location == NSNotFound,
+                    "temporary [Touch] touchesBegan diagnostic log must be removed");
+        ASSERT_TRUE([mainSrc rangeOfString:@"PAAmbientIdleDimmedBrightness(_activeBrightness)"].location != NSNotFound,
+                    "AmbientIdle must use UIKit brightness dimming");
+        ASSERT_TRUE([mainSrc rangeOfString:@"ApplyDisplayBacklightFactor(0.01f, 0.25f)"].location != NSNotFound,
+                    "ObsidianStandby must retain deep standby BackBoard dimming");
+        NSRange actRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateActive"];
+        NSRange ambRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateAmbientIdle"];
+        NSRange obsRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateObsidianStandby"];
+        ASSERT_TRUE(actRange.location != NSNotFound && ambRange.location != NSNotFound && obsRange.location != NSNotFound && ambRange.location > actRange.location && obsRange.location > ambRange.location,
+                    "Active, AmbientIdle, and ObsidianStandby blocks located");
+        if (actRange.location != NSNotFound && ambRange.location > actRange.location) {
+            NSString *actBlock = [mainSrc substringWithRange:NSMakeRange(actRange.location, ambRange.location - actRange.location)];
+            ASSERT_TRUE([actBlock rangeOfString:@"[UIScreen mainScreen].brightness = _activeBrightness"].location != NSNotFound,
+                        "Active transition must restore _activeBrightness");
+        }
+        if (ambRange.location != NSNotFound && obsRange.location > ambRange.location) {
+            NSString *ambBlock = [mainSrc substringWithRange:NSMakeRange(ambRange.location, obsRange.location - ambRange.location)];
+            ASSERT_TRUE([ambBlock rangeOfString:@"ApplyDisplayBacklightFactor"].location == NSNotFound,
+                        "AmbientIdle must not invoke aggressive BackBoardServices dimming");
+        }
+        // Check B, I, K, H source contracts
+        ASSERT_TRUE([mainSrc rangeOfString:@"hasPrefix:@\"[event:\""].location == NSNotFound,
+                    "native must not trust [event: transcript prefix");
+        ASSERT_TRUE([mainSrc rangeOfString:@"[json objectForKey:@\"is_event\"]"].location != NSNotFound,
+                    "native must check explicit is_event discriminator");
+        ASSERT_TRUE([mainSrc rangeOfString:@"PAStagingValidateEdgeConnect"].location != NSNotFound,
+                    "staging edge_connect must validate URL and token binding");
+        ASSERT_TRUE([mainSrc rangeOfString:@"PATurnResponseGateShouldAcceptTerminal"].location != NSNotFound,
+                    "terminal responses must correlate with pending turn");
+        ASSERT_TRUE([mainSrc rangeOfString:@"_asyncPrepGen"].location != NSNotFound,
+                    "async voice/vision prep must capture operation generation");
+        ASSERT_TRUE([mainSrc rangeOfString:@"proactive_event"].location != NSNotFound,
+                    "proactive events must not classify as intentional user interaction");
+    }
+
+    // A. Staging edge_connect URL + credential binding tests
+    const char *stReason = NULL;
+    ASSERT_TRUE(PAStagingValidateEdgeConnect("tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                             "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                             "stg-tok-1", "stg-tok-1", &stReason),
+                "A. staging URL + matching staging token accepted");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect("tars-physical-agent-edge.saurabhkumar22-comp.workers.dev",
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "prod-tok", "stg-tok-1", &stReason),
+                 "A. production URL supplied to staging build must be rejected");
+    ASSERT_TRUE(strcmp(stReason, "staging_url_mismatch") == 0, "A. mismatch reason=staging_url_mismatch");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect("tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "prod-tok", "stg-tok-1", &stReason),
+                 "A. caller production token on staging URL must be rejected");
+    ASSERT_TRUE(strcmp(stReason, "staging_token_mismatch") == 0, "A. mismatch reason=staging_token_mismatch");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect(NULL,
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              NULL, "", &stReason),
+                 "A. missing staging token must fail closed");
+
+    // D & J. Terminal correlation and strict ID-less rejection during pending turn
+    PATurnResponseGate tg;
+    const char *tgReason = NULL;
+    PATurnResponseGateReset(&tg, 1);
+    PATurnResponseGateOnTurnStart(&tg, 1, "turn-A");
+    PATurnResponseGateOnTurnStart(&tg, 1, "turn-B");
+    ASSERT_FALSE(PATurnResponseGateShouldAcceptTerminal(&tg, 1, "turn-A", &tgReason),
+                 "D. Turn A terminal error must not clear Turn B");
+    ASSERT_TRUE(strcmp(tgReason, "turn_id_mismatch") == 0, "D. stale terminal reason=turn_id_mismatch");
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&tg, 1, false, NULL, &tgReason),
+                 "J. ID-less reply during pending turn must be rejected");
+    ASSERT_TRUE(strcmp(tgReason, "missing_turn_id") == 0, "J. ID-less reason=missing_turn_id");
+    ASSERT_TRUE(PATurnResponseGateShouldAccept(&tg, 1, false, "turn-B", &tgReason),
+                "D. Turn B remains valid and succeeds");
+    ASSERT_FALSE(PATurnResponseGateShouldAcceptTerminal(&tg, 1, "turn-B", &tgReason),
+                 "D. duplicate terminal after Turn B consumed must be rejected");
+
+    // M. Mixed energy-active out-of-band ZCR + in-band speech buffer semantics
+    {
+        PAWakeSpeechGateState ms;
+        const char *mReason = NULL;
+        PAWakeSpeechGateOnset(&ms, makeGateMetrics(-22.0f, 0.01f), 1600); // out-of-band ZCR onset
+        PAWakeSpeechGateStep(&ms, makeGateMetrics(-22.0f, 0.70f), -38.0f, 1600); // out-of-band high ZCR
+        PAWakeSpeechGateStep(&ms, makeGateMetrics(-22.0f, 0.70f), -38.0f, 1600); // 4800 energy-active, streak=0
+        ASSERT_TRUE(ms.activeVoiceSamples == 4800 && ms.maxConsecutiveSpeechBuffers == 0,
+                    "M. activeVoiceSamples tracks energy-active samples while streak stays 0");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&ms, 4800, kWakeMinConsecutiveSpeechBuffers, &mReason),
+                     "M. mixed non-speech buffers must still be rejected");
+    }
+}
+
 int main(int argc, const char *argv[]) {
     (void)argc;
     (void)argv;
@@ -495,6 +898,10 @@ int main(int argc, const char *argv[]) {
     testWakeBlowDetector();
     testWebSocketParser();
     testCommandValidator();
+    testWakeSpeechGate();
+    testStandbyWakePolicy();
+    testTurnResponseGate();
+    testAmbientIdleDimmingAndContracts();
     [pool drain];
 
     printf("Native Audit Tests: %d passed, %d failed\n", g_passCount, g_failCount);

@@ -16,3 +16,18 @@ new_sqlite_classes = ["TarsSession"]
 [[kv_namespaces]]
 binding = "TARS_STATE"
 id = "fbc841a003ea44c3a62556cf5574fe38"
+
+[env.staging]
+name = "tars-physical-agent-edge-staging"
+vars = { TARS_ENV = "staging", TARS_WORKER_NAME = "tars-physical-agent-edge-staging" }
+
+[env.staging.ai]
+binding = "AI"
+
+[[env.staging.durable_objects.bindings]]
+name = "TARS_SESSION"
+class_name = "TarsSession"
+
+[[env.staging.kv_namespaces]]
+binding = "TARS_STATE"
+id = "a504a23798b94190a9f0ac8a86a106da"

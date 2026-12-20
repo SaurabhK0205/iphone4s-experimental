@@ -666,7 +666,8 @@ test("TarsSession allows follow-up replies without wake word when AWAITING_USER_
       include_tts: false,
     }));
     assert.equal(ws.sent[1].type, "action");
-    assert.equal(ws.sent[1].conversation_state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(ws.sent[1].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    assert.equal(ws.sent[1].expect_reply, true);
     const hist = store.get("history");
     assert.equal(hist.length, 4);
     assert.equal(hist[0].content, "Hey TARS");
@@ -848,4 +849,474 @@ test("TarsSession wake_ignored cleanup does not clear a newer concurrent AWAITIN
     Date.now = originalDateNow;
     globalThis.fetch = originalFetch;
   }
+});
+
+test("Worker /health reports production default and staging identity when configured", async () => {
+  const prodResp = await edge.default.fetch(new Request("https://example.workers.dev/health"), {
+    TARS_STATE: {},
+    AI: {},
+  });
+  const prodBody = await prodResp.json();
+  assert.equal(prodBody.status, "ok");
+  assert.equal(prodBody.worker, "tars-physical-agent-edge");
+  assert.equal(prodBody.environment, "production");
+  assert.equal(prodBody.kv_bound, true);
+  assert.equal(prodBody.ai_bound, true);
+
+  const stgResp = await edge.default.fetch(new Request("https://example.workers.dev/health"), {
+    TARS_WORKER_NAME: "tars-physical-agent-edge-staging",
+    TARS_ENV: "staging",
+    TARS_STATE: {},
+    AI: {},
+  });
+  const stgBody = await stgResp.json();
+  assert.equal(stgBody.status, "ok");
+  assert.equal(stgBody.worker, "tars-physical-agent-edge-staging");
+  assert.equal(stgBody.environment, "staging");
+  assert.equal(stgBody.hibernation, true);
+  assert.equal(stgBody.kv_bound, true);
+  assert.equal(stgBody.ai_bound, true);
+});
+
+test("transcribeAudioCascade stops on empty/whitespace Groq transcripts and falls back only on errors", async () => {
+  const originalFetch = globalThis.fetch;
+  let groqMode = "text";
+  let cfCalls = 0;
+  globalThis.fetch = async () => {
+    if (groqMode === "text") return new Response(JSON.stringify({ text: "  Hey TARS  " }), { status: 200 });
+    if (groqMode === "empty") return new Response(JSON.stringify({ text: "" }), { status: 200 });
+    if (groqMode === "whitespace") return new Response(JSON.stringify({ text: "   \n\t " }), { status: 200 });
+    if (groqMode === "429") return new Response("rate limited", { status: 429 });
+    return new Response("bad gateway", { status: 502 });
+  };
+  const env = {
+    GROQ_API_KEY: "test-key",
+    AI: {
+      async run(model) {
+        cfCalls += 1;
+        return { text: `cf:${model}` };
+      },
+    },
+  };
+  try {
+    groqMode = "text";
+    cfCalls = 0;
+    assert.equal(await edge.transcribeAudioCascade(new Uint8Array([1, 2, 3]), env, { wakeCheck: true }), "Hey TARS");
+    assert.equal(cfCalls, 0);
+
+    groqMode = "empty";
+    cfCalls = 0;
+    assert.equal(await edge.transcribeAudioCascade(new Uint8Array([1, 2, 3]), env, { wakeCheck: true }), "");
+    assert.equal(cfCalls, 0);
+
+    groqMode = "whitespace";
+    cfCalls = 0;
+    assert.equal(await edge.transcribeAudioCascade(new Uint8Array([1, 2, 3]), env, { wakeCheck: true }), "");
+    assert.equal(cfCalls, 0);
+
+    groqMode = "429";
+    cfCalls = 0;
+    assert.equal(
+      await edge.transcribeAudioCascade(new Uint8Array([1, 2, 3]), env, { wakeCheck: true }),
+      "cf:@cf/openai/whisper-large-v3-turbo"
+    );
+    assert.equal(cfCalls, 1);
+
+    groqMode = "502";
+    cfCalls = 0;
+    assert.equal(
+      await edge.transcribeAudioCascade(new Uint8Array([1, 2, 3]), env, { wakeCheck: true }),
+      "cf:@cf/openai/whisper-large-v3-turbo"
+    );
+    assert.equal(cfCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Multi-turn conversation continuity policy: substantive statements, explicit termination, timeout, and failure isolation", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDateNow = Date.now;
+  let fakeNow = 1_000_000;
+  Date.now = () => fakeNow;
+
+  let nextReply = { speech: "Start with power and processing.", expression: "neutral", expect_reply: false };
+  let failLlm = false;
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      if (failLlm) {
+        return new Response("upstream error", { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(nextReply) } }] }),
+        { status: 200 }
+      );
+    }
+    return new Response("", { status: 404 });
+  };
+
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-continuity");
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    // 1. Substantive statement with expect_reply: false still opens 25s follow-up
+    nextReply = { speech: "Start with a reliable microcontroller and clean power.", expression: "neutral", expect_reply: false };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c1",
+      text: "Hey TARS, what should I start with for a desk robot?",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[0].type, "action");
+    assert.equal(ws.sent[0].expect_reply, true);
+    assert.equal(ws.sent[0].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 1_000_000 + 45_000);
+
+    // 5 & 11. Valid follow-up without wake phrase succeeds and resets the server deadline
+    fakeNow = 1_020_000;
+    nextReply = { speech: "An ESP32 with offloaded cloud reasoning fits well.", expression: "thinking", expect_reply: false };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c2",
+      text: "Mostly interaction and voice.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[1].type, "action");
+    assert.equal(ws.sent[1].expect_reply, true);
+    assert.equal(ws.sent[1].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 1_020_000 + 45_000);
+
+    // 6. Follow-up near the boundary (44.9s later) succeeds and extends deadline
+    fakeNow = 1_064_900;
+    nextReply = { speech: "Would you run that locally or in the cloud?", expression: "curious", expect_reply: true };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c3",
+      text: "What would you use for its brain?",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[2].type, "action");
+    assert.equal(ws.sent[2].expect_reply, true);
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 1_064_900 + 45_000);
+
+    // 9. Failed follow-up does not leave stale turn_id or extend deadline
+    fakeNow = 1_070_000;
+    failLlm = true;
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c4-fail",
+      text: "Cloud probably.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    failLlm = false;
+    assert.equal(ws.sent[3].type, "error");
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 1_064_900 + 45_000);
+    assert.equal(store.get("conversation_state").last_turn_id, "c3");
+
+    // 7 & 8. After timeout, background speech without wake phrase is rejected and state returns to IDLE
+    fakeNow = 1_064_900 + 45_001;
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c5-bg",
+      text: "Random background chatter in the room.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[4].type, "wake_ignored");
+    assert.equal(ws.sent[4].conversation_state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(store.get("conversation_state").state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 0);
+
+    // 4. Failed provider turn while IDLE does not open follow-up
+    failLlm = true;
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c6-fail",
+      text: "Hey TARS, are you there?",
+      wake_check: true,
+      include_tts: false,
+    }));
+    failLlm = false;
+    assert.equal(ws.sent[5].type, "error");
+    assert.equal(store.get("conversation_state").state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+
+    // 2 & 3. Question opens follow-up, then explicit termination closes it cleanly
+    nextReply = { speech: "What else can I help with?", expression: "curious", expect_reply: false };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c7",
+      text: "Hey TARS, quick check.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[6].expect_reply, true);
+    assert.equal(ws.sent[6].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+
+    nextReply = { speech: "Standing by.", expression: "neutral", expect_reply: false, end_conversation: true };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c8-end",
+      text: "That's all, goodbye.",
+      wake_check: true,
+      include_tts: false,
+    }));
+    assert.equal(ws.sent[7].type, "action");
+    assert.equal(ws.sent[7].expect_reply, false);
+    assert.equal(ws.sent[7].conversation_state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(store.get("conversation_state").state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(store.get("conversation_state").awaiting_reply_until, 0);
+
+    // 12. Conversation history remains ordered and intact
+    const hist = store.get("history");
+    assert.deepEqual(
+      hist.map((m) => m.role),
+      ["user", "assistant", "user", "assistant", "user", "assistant", "user", "assistant", "user", "assistant"]
+    );
+    assert.equal(hist[0].content, "Hey TARS, what should I start with for a desk robot?");
+    assert.equal(hist[2].content, "Mostly interaction and voice.");
+    assert.equal(hist[4].content, "What would you use for its brain?");
+    assert.equal(hist[8].content, "That's all, goodbye.");
+
+    // Direct policy helper checks (user farewell overrides expect_reply, sleep expression ends conversation)
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Goodbye TARS",
+        action: { speech: "Let me know if you need anything?", expression: "neutral", expect_reply: true },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: false, endConversation: true }
+    );
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Hey TARS, tell me about Mars",
+        action: { speech: "Mars has a thin CO2 atmosphere.", expression: "neutral", expect_reply: false },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: true, endConversation: false }
+    );
+    // Explicit end_conversation flag and sleep expression terminate even on non-farewell transcripts
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Okay, got it.",
+        action: { speech: "Standing by.", expression: "neutral", end_conversation: true, expect_reply: true },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: false, endConversation: true }
+    );
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Good talking to you.",
+        action: { speech: "Resting now.", expression: "sleep", expect_reply: true },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: false, endConversation: true }
+    );
+
+    // G. Farewell detection handles mentions, negations, and questions without false positives
+    assert.equal(edge.isUserEndingConversation("Don't say goodbye yet."), false);
+    assert.equal(edge.isUserEndingConversation("What does goodbye mean?"), false);
+    assert.equal(edge.isUserEndingConversation("He told me goodbye."), false);
+    assert.equal(edge.isUserEndingConversation("I might leave later."), false);
+    assert.equal(edge.isUserEndingConversation("That's all, goodbye."), true);
+    assert.equal(edge.isUserEndingConversation("Good night, TARS."), true);
+
+    // E. TTS failure prevents opening AWAITING_USER_REPLY, while text-only and successful TTS open it
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Hey TARS, tell me a fact",
+        action: { speech: "Jupiter has 95 moons.", expression: "neutral", expect_reply: true },
+        skipInitialCaptureTts: false,
+        ttsRequested: true,
+        ttsSucceeded: false,
+      }),
+      { expectReply: false, endConversation: false }
+    );
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Hey TARS, tell me a fact",
+        action: { speech: "Jupiter has 95 moons.", expression: "neutral", expect_reply: false },
+        skipInitialCaptureTts: false,
+        ttsRequested: true,
+        ttsSucceeded: true,
+      }),
+      { expectReply: true, endConversation: false }
+    );
+
+    // F. Parent end_conversation propagates across camera inspection follow-up
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Analyze the captured photo(s)",
+        action: { speech: "I see a coffee mug.", expression: "neutral", expect_reply: true },
+        skipInitialCaptureTts: false,
+        parentEnded: true,
+      }),
+      { expectReply: false, endConversation: true }
+    );
+
+    // B & D. User text starting with "[event:" has is_event: false and wake_ignored echoes turn_id
+    nextReply = { speech: "I see what you wrote.", expression: "neutral", expect_reply: false };
+    await session.webSocketMessage(ws, JSON.stringify({
+      type: "turn",
+      turn_id: "c9-forged-event",
+      text: "[event:mic_blow] Hey TARS",
+      wake_check: true,
+      include_tts: false,
+    }));
+    const forgedResp = ws.sent[ws.sent.length - 1];
+    assert.equal(forgedResp.is_event, false);
+    assert.equal(forgedResp.turn_id, "c9-forged-event");
+  } finally {
+    Date.now = originalDateNow;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession concurrent overlapping Turn A and Turn B prevents Turn A from overwriting Turn B history", async () => {
+  const originalFetch = globalThis.fetch;
+  let releaseTurnA;
+  let markTurnAStarted;
+  const turnAStarted = new Promise((r) => { markTurnAStarted = r; });
+  let callCount = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      callCount++;
+      if (callCount === 1) {
+        markTurnAStarted();
+        await new Promise((r) => { releaseTurnA = r; });
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Reply A", expression: "neutral" }) } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Reply B", expression: "neutral" }) } }] }), { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-overlap");
+    const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+    const pA = session.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "ov-A", text: "Hey TARS, turn A", wake_check: true, include_tts: false }));
+    await turnAStarted;
+    const pB = session.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "ov-B", text: "Hey TARS, turn B", wake_check: true, include_tts: false }));
+    await Promise.resolve();
+    releaseTurnA();
+    await Promise.all([pA, pB]);
+    const actA = ws.sent.find((m) => m.turn_id === "ov-A");
+    const actB = ws.sent.find((m) => m.turn_id === "ov-B");
+    assert.equal(actA.action.speech, "Reply A");
+    assert.equal(actB.action.speech, "Reply B");
+    const hist = store.get("history");
+    assert.deepEqual(
+      hist.map((m) => m.content),
+      ["Hey TARS, turn A", "Reply A", "Hey TARS, turn B", "Reply B"]
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession turnSuperseded prevents stale paused turn from overwriting newer admitted turn history or state", async () => {
+  const originalFetch = globalThis.fetch;
+  let releaseTurnA;
+  let markTurnAStarted;
+  const turnAStarted = new Promise((r) => { markTurnAStarted = r; });
+  let callCount = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      callCount++;
+      if (callCount === 1) {
+        markTurnAStarted();
+        await new Promise((r) => { releaseTurnA = r; });
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Stale A", expression: "neutral" }) } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ speech: "Fresh B", expression: "neutral" }) } }] }), { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    const { ctx, store, makeWS } = createMockDOContext("session-supersede");
+    const sessionA = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const sessionB = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+    const ws = makeWS();
+
+    const pA = sessionA.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "sup-A", text: "Hey TARS, stale A", wake_check: true, include_tts: false }));
+    await turnAStarted;
+    await sessionB.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "sup-B", text: "Hey TARS, fresh B", wake_check: true, include_tts: false }));
+    releaseTurnA();
+    await pA;
+
+    const actA = ws.sent.find((m) => m.turn_id === "sup-A");
+    const actB = ws.sent.find((m) => m.turn_id === "sup-B");
+    assert.equal(actA.superseded, true);
+    assert.equal(Boolean(actB.superseded), false);
+    const hist = store.get("history");
+    assert.deepEqual(hist.map((m) => m.content), ["Hey TARS, fresh B", "Fresh B"]);
+    assert.equal(store.get("conversation_state").last_turn_id, "sup-B");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession camera inspection termination is governed by Worker state and ignores forged client parent_end_conversation", async () => {
+  const originalFetch = globalThis.fetch;
+  let mode = "non_terminating_parent";
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.groq.com/openai/v1/chat/completions")) {
+      const reply = mode === "non_terminating_parent"
+        ? { speech: "Taking a look.", expression: "curious", capture_camera: "back", inspect_after_capture: true, expect_reply: true }
+        : mode === "terminating_parent"
+          ? { speech: "Checking then signing off.", expression: "neutral", capture_camera: "back", inspect_after_capture: true, end_conversation: true }
+          : { speech: "I see a desk lamp.", expression: "neutral", expect_reply: true };
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }), { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  };
+  try {
+    // 1. Forged parent_end_conversation: true on non-terminating camera flow cannot force termination
+    const { ctx: ctx1, makeWS: makeWS1 } = createMockDOContext("session-cam-forge-true");
+    const s1 = new edge.TarsSession(ctx1, { GROQ_API_KEY: "test-key" });
+    const ws1 = makeWS1();
+    mode = "non_terminating_parent";
+    await s1.webSocketMessage(ws1, JSON.stringify({ type: "turn", turn_id: "cam1", text: "Hey TARS, look at this", wake_check: true, supports_camera_capture: true, include_tts: false }));
+    mode = "followup";
+    await s1.webSocketMessage(ws1, JSON.stringify({ type: "turn", turn_id: "cam1-f", text: "Analyze photo", is_vision_followup: true, parent_end_conversation: true, include_tts: false }));
+    assert.equal(ws1.sent[1].conversation_state, edge.CONVERSATION_STATES.AWAITING_USER_REPLY);
+    assert.equal(ws1.sent[1].expect_reply, true);
+
+    // 2. Terminating parent preserves end_conversation even if client forges parent_end_conversation: false
+    const { ctx: ctx2, makeWS: makeWS2 } = createMockDOContext("session-cam-forge-false");
+    const s2 = new edge.TarsSession(ctx2, { GROQ_API_KEY: "test-key" });
+    const ws2 = makeWS2();
+    mode = "terminating_parent";
+    await s2.webSocketMessage(ws2, JSON.stringify({ type: "turn", turn_id: "cam2", text: "Hey TARS, look at this", wake_check: true, supports_camera_capture: true, include_tts: false }));
+    mode = "followup";
+    await s2.webSocketMessage(ws2, JSON.stringify({ type: "turn", turn_id: "cam2-f", text: "Analyze photo", is_vision_followup: true, parent_end_conversation: false, include_tts: false }));
+    assert.equal(ws2.sent[1].conversation_state, edge.CONVERSATION_STATES.IDLE_WAKE_LISTENING);
+    assert.equal(ws2.sent[1].expect_reply, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("TarsSession audio_too_large and image_too_large echo originating turn_id and omit when absent", async () => {
+  const { ctx, makeWS } = createMockDOContext("session-oversize");
+  const session = new edge.TarsSession(ctx, { GROQ_API_KEY: "test-key" });
+  const ws = makeWS();
+  const hugeAudio = "A".repeat(20 * 1024 * 1024 + 1);
+  const hugeImg = "B".repeat(14 * 1024 * 1024 + 1);
+
+  await session.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "err-aud-1", audio_b64: hugeAudio }));
+  await session.webSocketMessage(ws, JSON.stringify({ type: "turn", turn_id: "err-img-1", back_image_b64: hugeImg }));
+  await session.webSocketMessage(ws, JSON.stringify({ type: "turn", audio_b64: hugeAudio }));
+
+  assert.equal(ws.sent[0].error, "audio_too_large");
+  assert.equal(ws.sent[0].turn_id, "err-aud-1");
+  assert.equal(ws.sent[1].error, "image_too_large");
+  assert.equal(ws.sent[1].turn_id, "err-img-1");
+  assert.equal(ws.sent[2].error, "audio_too_large");
+  assert.equal(Object.prototype.hasOwnProperty.call(ws.sent[2], "turn_id"), false);
 });
