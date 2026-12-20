@@ -331,14 +331,23 @@ function normalizeTarsAction(rawText) {
 function isUserEndingConversation(transcript) {
   const norm = String(transcript || "")
     .toLowerCase()
-    .replace(/[^a-z0-9'\s]/g, " ")
+    .replace(/[^a-z0-9'\s?]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!norm) return false;
-  if (/^(bye|goodbye|good bye|good night|goodnight|see you|see ya|later|that'?s all|that is all|nothing else|never ?mind|stop listening|end conversation|we'?re done|i'?m done)(\s+tars)?$/.test(norm)) {
+  const noQ = norm.replace(/\?/g, "").trim();
+  if (!noQ) return false;
+  // Direct standalone farewells always terminate.
+  if (/^(bye|goodbye|good bye|good night|goodnight|see you|see ya|later|that'?s all|that is all|nothing else|never ?mind|stop listening|end conversation|we'?re done|i'?m done)(\s+tars)?$/.test(noQ)) {
     return true;
   }
-  return /\b(goodbye|bye tars|stop listening|end conversation|that'?s all for now|talk to you later)\b/.test(norm);
+  // Questions, negations, and reported mentions must not be treated as farewells.
+  if (norm.endsWith("?") ||
+      /^(what|why|how|when|where|who|which|is|are|do|does|did|can|could|would|should)\b/.test(noQ) ||
+      /\b(don'?t|do not|never|not|didn'?t|said|told me|mean|means|meaning)\b/.test(noQ)) {
+    return false;
+  }
+  return /\b(goodbye|bye tars|stop listening|end conversation|that'?s all for now|talk to you later)\b/.test(noQ);
 }
 
 function isTarsEndingConversation(speech) {
@@ -354,18 +363,29 @@ function isTarsEndingConversation(speech) {
   return /\b(signing off|going back to sleep|ending (?:the )?conversation|talk to you later)\b/.test(norm);
 }
 
-function resolveTurnFollowUpExpectation({ transcript, action, skipInitialCaptureTts }) {
-  if (skipInitialCaptureTts) {
-    return { expectReply: false, endConversation: false };
-  }
+function resolveTurnFollowUpExpectation({
+  transcript,
+  action,
+  skipInitialCaptureTts,
+  ttsRequested = false,
+  ttsSucceeded = false,
+  parentEnded = false,
+}) {
   const explicitEnd = Boolean(
+    parentEnded ||
     action?.end_conversation === true ||
     action?.expression === "sleep" ||
     isUserEndingConversation(transcript) ||
     isTarsEndingConversation(action?.speech)
   );
+  if (skipInitialCaptureTts) {
+    return { expectReply: false, endConversation: explicitEnd };
+  }
   if (explicitEnd) {
     return { expectReply: false, endConversation: true };
+  }
+  if (ttsRequested && !ttsSucceeded) {
+    return { expectReply: false, endConversation: false };
   }
   const substantiveSpeech = typeof action?.speech === "string" && action.speech.trim().length > 0;
   return {
@@ -1688,6 +1708,7 @@ export class TarsSession extends DurableObject {
               ws.send(
                 JSON.stringify({
                   type: "action",
+                  is_event: true,
                   transcript: `[event:${eventName}]`,
                   action: quipResult.action,
                   provider: quipResult.provider,
@@ -1855,7 +1876,7 @@ export class TarsSession extends DurableObject {
           const startEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
           let transcript = normalizeTranscript(msg.text);
           if (transcript === null) {
-            safeSend({ type: "error", error: "transcript_too_long" });
+            safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "transcript_too_long" });
             return;
           }
           const audioB64 = typeof msg.audio_b64 === "string" ? msg.audio_b64 : "";
@@ -1865,11 +1886,11 @@ export class TarsSession extends DurableObject {
           const isVisionFollowup = msg.is_vision_followup === true;
 
           if (audioB64.length > MAX_AUDIO_B64_CHARS) {
-            safeSend({ type: "error", error: "audio_too_large" });
+            safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "audio_too_large" });
             return;
           }
           if (frontB64.length > MAX_IMAGE_B64_CHARS || backB64.length > MAX_IMAGE_B64_CHARS) {
-            safeSend({ type: "error", error: "image_too_large" });
+            safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "image_too_large" });
             return;
           }
 
@@ -1921,7 +1942,7 @@ export class TarsSession extends DurableObject {
             transcript = normalizeTranscript(await transcribeAudioCascade(audioBytes, this.env, { wakeCheck: wakeCheck && !awaitingReply }));
             if (transcript === null) {
               await releaseFailedTurnId();
-              safeSend({ type: "error", error: "transcript_too_long" });
+              safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "transcript_too_long" });
               return;
             }
             sttMs = Date.now() - sttStartMs;
@@ -1954,6 +1975,7 @@ export class TarsSession extends DurableObject {
             });
             safeSend({
               type: "wake_ignored",
+              ...(turnId ? { turn_id: turnId } : {}),
               transcript: transcript || "",
               stt_ms: sttMs,
               conversation_state: respConvState,
@@ -1963,7 +1985,7 @@ export class TarsSession extends DurableObject {
 
           if (!transcript) {
             await releaseFailedTurnId();
-            safeSend({ type: "error", error: "empty_transcript" });
+            safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "empty_transcript" });
             return;
           }
 
@@ -2035,10 +2057,29 @@ export class TarsSession extends DurableObject {
         preferences = finalIdentity.preferences;
         memories = finalIdentity.memories;
 
+        const skipInitialCaptureTts = Boolean(
+          msg.supports_camera_capture === true &&
+          result.action.capture_camera &&
+          result.action.inspect_after_capture
+        );
+        const preCaptureFollowUp = resolveTurnFollowUpExpectation({
+          transcript,
+          action: result.action,
+          skipInitialCaptureTts,
+        });
+        let parentVisionEnded = false;
+        let turnSuperseded = false;
         const currentEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
         if (currentEpoch === startEpoch) {
+          const latestBeforeCommit = (await this.ctx.storage.get("conversation_state")) || {};
+          if (turnId && latestBeforeCommit.last_turn_id && latestBeforeCommit.last_turn_id !== turnId) {
+            turnSuperseded = true;
+          }
+        }
+        if (currentEpoch === startEpoch && !turnSuperseded) {
           let nextHistory;
           if (isVisionFollowup && history.length > 0 && history[history.length - 1].role === "assistant" && history[history.length - 1].vision_pending === true) {
+            parentVisionEnded = Boolean(history[history.length - 1].vision_end_conversation);
             nextHistory = [
               ...history.slice(0, -1),
               { role: "assistant", content: result.action.speech },
@@ -2052,7 +2093,12 @@ export class TarsSession extends DurableObject {
               {
                 role: "assistant",
                 content: result.action.speech,
-                ...(result.action.capture_camera && result.action.inspect_after_capture ? { vision_pending: true } : {}),
+                ...(result.action.capture_camera && result.action.inspect_after_capture
+                  ? {
+                      vision_pending: true,
+                      ...(preCaptureFollowUp.endConversation ? { vision_end_conversation: true } : {}),
+                    }
+                  : {}),
               },
             ].slice(-(MAX_HISTORY_TURNS * 2));
           }
@@ -2134,18 +2180,6 @@ export class TarsSession extends DurableObject {
           }
         }
 
-        const skipInitialCaptureTts = Boolean(
-          msg.supports_camera_capture === true &&
-          result.action.capture_camera &&
-          result.action.inspect_after_capture
-        );
-        const followUp = resolveTurnFollowUpExpectation({
-          transcript,
-          action: result.action,
-          skipInitialCaptureTts,
-        });
-        result.action.expect_reply = followUp.expectReply;
-        result.action.end_conversation = followUp.endConversation;
         const shouldTts = msg.include_tts !== false && !skipInitialCaptureTts;
         const ttsStartMs = Date.now();
         const synthTurnFn = typeof this.env?.synthesizeSpeech === "function"
@@ -2160,14 +2194,29 @@ export class TarsSession extends DurableObject {
           }
         }
         const ttsMs = shouldTts ? (Date.now() - ttsStartMs) : 0;
+        const followUp = resolveTurnFollowUpExpectation({
+          transcript,
+          action: result.action,
+          skipInitialCaptureTts,
+          ttsRequested: shouldTts,
+          ttsSucceeded: Boolean(tts && tts.audio_b64),
+          parentEnded: parentVisionEnded,
+        });
+        result.action.expect_reply = followUp.expectReply;
+        result.action.end_conversation = followUp.endConversation;
         let committedConvState = CONVERSATION_STATES.IDLE_WAKE_LISTENING;
         let committedExpectReply = false;
         await this.ctx.blockConcurrencyWhile(async () => {
           const postEpoch = (await this.ctx.storage.get("history_epoch")) || 0;
-          if (postEpoch !== startEpoch) {
+          if (postEpoch !== startEpoch || turnSuperseded) {
             return;
           }
           const latestConv = (await this.ctx.storage.get("conversation_state")) || {};
+          if (turnId && latestConv.last_turn_id && latestConv.last_turn_id !== turnId) {
+            turnSuperseded = true;
+            committedConvState = latestConv.state || CONVERSATION_STATES.IDLE_WAKE_LISTENING;
+            return;
+          }
           const nextConvState = result.action.expect_reply
             ? {
                 state: CONVERSATION_STATES.AWAITING_USER_REPLY,
@@ -2190,7 +2239,9 @@ export class TarsSession extends DurableObject {
 
         safeSend({
           type: "action",
+          is_event: false,
           ...(turnId ? { turn_id: turnId } : {}),
+          ...(turnSuperseded ? { superseded: true } : {}),
           transcript,
           action: result.action,
           provider: result.provider,
@@ -2217,6 +2268,7 @@ export class TarsSession extends DurableObject {
         await releaseFailedTurnId();
         safeSend({
           type: "error",
+          ...(turnId ? { turn_id: turnId } : {}),
           error: "turn_failed",
           message: err instanceof Error ? err.message : String(err),
         });
@@ -2224,7 +2276,7 @@ export class TarsSession extends DurableObject {
       };
       const pending = this._pendingTurns || 0;
       if (pending >= 2) {
-        safeSend({ type: "error", error: "turn_backlog_exceeded" });
+        safeSend({ type: "error", ...(turnId ? { turn_id: turnId } : {}), error: "turn_backlog_exceeded" });
         return;
       }
       this._pendingTurns = pending + 1;

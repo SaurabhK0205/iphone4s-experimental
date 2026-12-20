@@ -818,6 +818,70 @@ static void testAmbientIdleDimmingAndContracts(void) {
             ASSERT_TRUE([ambBlock rangeOfString:@"ApplyDisplayBacklightFactor"].location == NSNotFound,
                         "AmbientIdle must not invoke aggressive BackBoardServices dimming");
         }
+        // Check B, I, K, H source contracts
+        ASSERT_TRUE([mainSrc rangeOfString:@"hasPrefix:@\"[event:\""].location == NSNotFound,
+                    "native must not trust [event: transcript prefix");
+        ASSERT_TRUE([mainSrc rangeOfString:@"[json objectForKey:@\"is_event\"]"].location != NSNotFound,
+                    "native must check explicit is_event discriminator");
+        ASSERT_TRUE([mainSrc rangeOfString:@"PAStagingValidateEdgeConnect"].location != NSNotFound,
+                    "staging edge_connect must validate URL and token binding");
+        ASSERT_TRUE([mainSrc rangeOfString:@"PATurnResponseGateShouldAcceptTerminal"].location != NSNotFound,
+                    "terminal responses must correlate with pending turn");
+        ASSERT_TRUE([mainSrc rangeOfString:@"_asyncPrepGen"].location != NSNotFound,
+                    "async voice/vision prep must capture operation generation");
+        ASSERT_TRUE([mainSrc rangeOfString:@"proactive_event"].location != NSNotFound,
+                    "proactive events must not classify as intentional user interaction");
+    }
+
+    // A. Staging edge_connect URL + credential binding tests
+    const char *stReason = NULL;
+    ASSERT_TRUE(PAStagingValidateEdgeConnect("tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                             "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                             "stg-tok-1", "stg-tok-1", &stReason),
+                "A. staging URL + matching staging token accepted");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect("tars-physical-agent-edge.saurabhkumar22-comp.workers.dev",
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "prod-tok", "stg-tok-1", &stReason),
+                 "A. production URL supplied to staging build must be rejected");
+    ASSERT_TRUE(strcmp(stReason, "staging_url_mismatch") == 0, "A. mismatch reason=staging_url_mismatch");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect("tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              "prod-tok", "stg-tok-1", &stReason),
+                 "A. caller production token on staging URL must be rejected");
+    ASSERT_TRUE(strcmp(stReason, "staging_token_mismatch") == 0, "A. mismatch reason=staging_token_mismatch");
+    ASSERT_FALSE(PAStagingValidateEdgeConnect(NULL,
+                                              "tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev",
+                                              NULL, "", &stReason),
+                 "A. missing staging token must fail closed");
+
+    // D & J. Terminal correlation and strict ID-less rejection during pending turn
+    PATurnResponseGate tg;
+    const char *tgReason = NULL;
+    PATurnResponseGateReset(&tg, 1);
+    PATurnResponseGateOnTurnStart(&tg, 1, "turn-A");
+    PATurnResponseGateOnTurnStart(&tg, 1, "turn-B");
+    ASSERT_FALSE(PATurnResponseGateShouldAcceptTerminal(&tg, 1, "turn-A", &tgReason),
+                 "D. Turn A terminal error must not clear Turn B");
+    ASSERT_TRUE(strcmp(tgReason, "turn_id_mismatch") == 0, "D. stale terminal reason=turn_id_mismatch");
+    ASSERT_FALSE(PATurnResponseGateShouldAccept(&tg, 1, false, NULL, &tgReason),
+                 "J. ID-less reply during pending turn must be rejected");
+    ASSERT_TRUE(strcmp(tgReason, "missing_turn_id") == 0, "J. ID-less reason=missing_turn_id");
+    ASSERT_TRUE(PATurnResponseGateShouldAccept(&tg, 1, false, "turn-B", &tgReason),
+                "D. Turn B remains valid and succeeds");
+    ASSERT_FALSE(PATurnResponseGateShouldAcceptTerminal(&tg, 1, "turn-B", &tgReason),
+                 "D. duplicate terminal after Turn B consumed must be rejected");
+
+    // M. Mixed energy-active out-of-band ZCR + in-band speech buffer semantics
+    {
+        PAWakeSpeechGateState ms;
+        const char *mReason = NULL;
+        PAWakeSpeechGateOnset(&ms, makeGateMetrics(-22.0f, 0.01f), 1600); // out-of-band ZCR onset
+        PAWakeSpeechGateStep(&ms, makeGateMetrics(-22.0f, 0.70f), -38.0f, 1600); // out-of-band high ZCR
+        PAWakeSpeechGateStep(&ms, makeGateMetrics(-22.0f, 0.70f), -38.0f, 1600); // 4800 energy-active, streak=0
+        ASSERT_TRUE(ms.activeVoiceSamples == 4800 && ms.maxConsecutiveSpeechBuffers == 0,
+                    "M. activeVoiceSamples tracks energy-active samples while streak stays 0");
+        ASSERT_FALSE(PAWakeSpeechGateShouldAccept(&ms, 4800, kWakeMinConsecutiveSpeechBuffers, &mReason),
+                     "M. mixed non-speech buffers must still be rejected");
     }
 }
 

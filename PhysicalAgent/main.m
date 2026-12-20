@@ -1244,6 +1244,7 @@ typedef enum {
     NSTimeInterval _lastPresenceQuipTime;
     NSTimeInterval _lastUserInteractionTime;
     PATurnResponseGate _turnResponseGate;
+    NSUInteger _asyncPrepGen;
 
     // Step 2: Local Behaviour Engine (deterministic, offline-capable)
     float _localAnnoyance;
@@ -4335,6 +4336,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token {
     _edgeSessionGen++;
     _edgeTtsSeq++;
+    _asyncPrepGen++;
     PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     if (!_edgeClient) {
         _edgeClient = [[PAEdgeWebSocketClient alloc] init];
@@ -4347,6 +4349,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
 - (void)disconnectEdge {
     _edgeSessionGen++;
     _edgeTtsSeq++;
+    _asyncPrepGen++;
     PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     if (_edgeClient) {
         [_edgeClient disconnect];
@@ -4469,6 +4472,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     [self setExpression:@"thinking"];
 
     if (!withVision) {
+        ++_asyncPrepGen;
         NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                             (_launchTurnPrefix ? _launchTurnPrefix : @"0"),
                             (unsigned long)_edgeSessionGen,
@@ -4487,12 +4491,13 @@ static const char *PAPowerStateName(MonolithPowerState state) {
 
     NSString *cam = ([camera isKindOfClass:[NSString class]] && [camera isEqualToString:@"back"]) ? @"back" : @"front";
     NSUInteger targetGen = _edgeSessionGen;
+    NSUInteger prepGen = ++_asyncPrepGen;
     PAEdgeWebSocketClient *targetClient = _edgeClient;
     NSString *textCopy = [[text copy] autorelease];
 
     [self takeSnapshot:cam completion:^(NSString *path, NSUInteger size, NSError *err) {
-        if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
-            NSLog(@"[EdgeWS] Dropping vision payload for stale session");
+        if (targetGen != self->_edgeSessionGen || prepGen != self->_asyncPrepGen || targetClient != self->_edgeClient || !targetClient.isConnected) {
+            NSLog(@"[EdgeWS] Dropping vision payload for stale or superseded turn");
             return;
         }
         if (!path || err) {
@@ -4532,7 +4537,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             [payload setObject:b64 forKey:key];
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
+                if (targetGen == self->_edgeSessionGen && prepGen == self->_asyncPrepGen && targetClient == self->_edgeClient && targetClient.isConnected) {
                     NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                                         (self->_launchTurnPrefix ? self->_launchTurnPrefix : @"0"),
                                         (unsigned long)targetGen,
@@ -4554,6 +4559,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     BOOL useVAD = (duration <= 0.0);
     NSTimeInterval clamped = useVAD ? 30.0 : ((duration >= 1.0 && duration <= 30.0) ? duration : 5.0);
     NSUInteger targetGen = _edgeSessionGen;
+    NSUInteger prepGen = ++_asyncPrepGen;
     PAEdgeWebSocketClient *targetClient = _edgeClient;
     NSString *cam = ([_activeCamera isEqualToString:@"back"]) ? @"back" : @"front";
 
@@ -4606,7 +4612,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
+                if (targetGen == self->_edgeSessionGen && prepGen == self->_asyncPrepGen && targetClient == self->_edgeClient && targetClient.isConnected) {
                     NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                                         (self->_launchTurnPrefix ? self->_launchTurnPrefix : @"0"),
                                         (unsigned long)targetGen,
@@ -4929,7 +4935,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         PAWakeSpeechGateReset(&_wakeSpeechGateState);
 
         if (!acceptUtterance) {
-            NSLog(@"[Wake] Dropped transient (voiced=%lu maxStreak=%u peak=%.1f dBFS reason=%s)",
+            NSLog(@"[Wake] Dropped transient (energySamples=%lu maxStreak=%u peak=%.1f dBFS reason=%s)",
                   (unsigned long)activeVoiceSamples, (unsigned)maxStreak, peakDBFS, rejectReason);
             BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = (_wakeUtteranceWasAwaitingReply && now <= _awaitingReplyUntil)
@@ -5037,6 +5043,15 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
 - (void)onWakeResponseTimeout:(NSTimer *)timer {
     _wakeResponseTimer = nil;
+    id userInfoObj = [timer userInfo];
+    if ([userInfoObj isKindOfClass:[NSNumber class]]) {
+        uint32_t timerTurnGen = [userInfoObj unsignedIntValue];
+        if (!_turnResponseGate.hasPendingTurn || timerTurnGen != _turnResponseGate.activeTurnGen) {
+            NSLog(@"[Wake] Ignoring obsolete response timeout (timerGen=%u activeGen=%u)",
+                  (unsigned)timerTurnGen, (unsigned)_turnResponseGate.activeTurnGen);
+            return;
+        }
+    }
     NSLog(@"[Wake] Response timeout; resetting listener");
     PATurnResponseGateOnTimeout(&_turnResponseGate);
     _edgeTtsSeq++;
@@ -5072,6 +5087,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
 
     NSUInteger targetGen = _edgeSessionGen;
+    NSUInteger prepGen = ++_asyncPrepGen;
     PAEdgeWebSocketClient *targetClient = [_edgeClient retain];
     NSData *wavCopy = [wavData retain];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -5097,13 +5113,14 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         };
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL valid = (targetGen == self->_edgeSessionGen &&
+                          prepGen == self->_asyncPrepGen &&
                           targetClient == self->_edgeClient &&
                           targetClient.isConnected &&
                           self->_wakeListenEnabled &&
                           self->_edgeWakeCheckSupported &&
                           sendWakeGen == self->_wakeGen);
             if (valid && [targetClient sendJSON:payload]) {
-                PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
+                uint32_t turnGen = PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
                 if (self->_wakeResponseTimer) {
                     [self->_wakeResponseTimer invalidate];
                     self->_wakeResponseTimer = nil;
@@ -5111,7 +5128,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                 self->_wakeResponseTimer = [NSTimer scheduledTimerWithTimeInterval:kWakeResponseTimeoutSec
                                                                            target:self
                                                                          selector:@selector(onWakeResponseTimeout:)
-                                                                         userInfo:nil
+                                                                         userInfo:@(turnGen)
                                                                           repeats:NO];
             } else {
                 [self clearWakeInFlight];
@@ -5333,6 +5350,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     if (!camPaths || [camPaths count] == 0 || !client) {
         return;
     }
+    NSUInteger prepGen = ++_asyncPrepGen;
     DeskCompanionViewController *blockSelf = [self retain];
     PAEdgeWebSocketClient *retainedClient = [client retain];
     NSDictionary *pathsCopy = [camPaths copy];
@@ -5388,7 +5406,8 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                     [blockSelf scheduleWakeListenerRestart:0.8];
                 } else {
                     BOOL sent = NO;
-                    if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                    uint32_t visionTurnGen = 0;
+                    if (targetGen == blockSelf->_edgeSessionGen && prepGen == blockSelf->_asyncPrepGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
                         NSString *visionTurnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
                                                   (blockSelf->_launchTurnPrefix ? blockSelf->_launchTurnPrefix : @"0"),
                                                   (unsigned long)targetGen,
@@ -5396,7 +5415,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         [(NSMutableDictionary *)finalPayload setObject:visionTurnId forKey:@"turn_id"];
                         sent = [retainedClient sendJSON:finalPayload];
                         if (sent) {
-                            PATurnResponseGateOnTurnStart(&blockSelf->_turnResponseGate, (uint32_t)targetGen, [visionTurnId UTF8String]);
+                            visionTurnGen = PATurnResponseGateOnTurnStart(&blockSelf->_turnResponseGate, (uint32_t)targetGen, [visionTurnId UTF8String]);
                         }
                     }
                     if (!sent) {
@@ -5413,7 +5432,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         blockSelf->_wakeResponseTimer = [NSTimer scheduledTimerWithTimeInterval:kWakeResponseTimeoutSec
                                                                                         target:blockSelf
                                                                                       selector:@selector(onWakeResponseTimeout:)
-                                                                                      userInfo:nil
+                                                                                      userInfo:@(visionTurnGen)
                                                                                        repeats:NO];
                     }
                     [finalPayload release];
@@ -5433,6 +5452,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     DeskCompanionViewController *blockSelf = [self retain];
     NSUInteger targetGen = _edgeSessionGen;
+    NSUInteger prepGen = ++_asyncPrepGen;
     PAEdgeWebSocketClient *targetClient = [_edgeClient retain];
     NSString *firstCopy = [firstCam copy];
     NSString *transcriptCopy = [origTranscript ? origTranscript : @"" copy];
@@ -5524,6 +5544,9 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 - (void)edgeWebSocketDidConnect:(PAEdgeWebSocketClient *)client {
     if (client != _edgeClient) return;
     _edgeWakeCheckSupported = NO;
+    _edgeTtsSeq++;
+    _asyncPrepGen++;
+    PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
     if (_statusTitleLabel) {
         _statusTitleLabel.text = @"EDGE MONOLITH // ONLINE";
@@ -5533,6 +5556,9 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
     if (client != _edgeClient) return;
     _edgeWakeCheckSupported = NO;
+    _edgeTtsSeq++;
+    _asyncPrepGen++;
+    PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     [self clearWakeInFlight];
     [self stopWakeListener];
     NSLog(@"[EdgeWS] Disconnected: %@", [error localizedDescription]);
@@ -5567,6 +5593,15 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     }
 
     if ([msgType isEqualToString:@"duplicate_turn_ignored"]) {
+        NSString *respTurnId = [json objectForKey:@"turn_id"];
+        const char *termReject = "unknown";
+        if (!PATurnResponseGateShouldAcceptTerminal(&_turnResponseGate,
+                                                    (uint32_t)_edgeSessionGen,
+                                                    ([respTurnId isKindOfClass:[NSString class]] ? [respTurnId UTF8String] : NULL),
+                                                    &termReject)) {
+            NSLog(@"[EdgeWS] Ignored stale duplicate_turn_ignored (reason=%s)", termReject);
+            return;
+        }
         [self clearWakeInFlight];
         [self resetConversationToIdleNotifyEdge:NO];
         [self scheduleWakeListenerRestart:0.25];
@@ -5574,6 +5609,15 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     }
 
     if ([msgType isEqualToString:@"wake_ignored"]) {
+        NSString *respTurnId = [json objectForKey:@"turn_id"];
+        const char *termReject = "unknown";
+        if (!PATurnResponseGateShouldAcceptTerminal(&_turnResponseGate,
+                                                    (uint32_t)_edgeSessionGen,
+                                                    ([respTurnId isKindOfClass:[NSString class]] ? [respTurnId UTF8String] : NULL),
+                                                    &termReject)) {
+            NSLog(@"[EdgeWS] Ignored stale wake_ignored (reason=%s)", termReject);
+            return;
+        }
         [self clearWakeInFlight];
         [self resetConversationToIdleNotifyEdge:NO];
         id sttMsObj = [json objectForKey:@"stt_ms"];
@@ -5593,6 +5637,15 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     }
 
     if ([msgType isEqualToString:@"error"]) {
+        NSString *respTurnId = [json objectForKey:@"turn_id"];
+        const char *termReject = "unknown";
+        if (!PATurnResponseGateShouldAcceptTerminal(&_turnResponseGate,
+                                                    (uint32_t)_edgeSessionGen,
+                                                    ([respTurnId isKindOfClass:[NSString class]] ? [respTurnId UTF8String] : NULL),
+                                                    &termReject)) {
+            NSLog(@"[EdgeWS] Ignored stale turn error (reason=%s): %@", termReject, json);
+            return;
+        }
         [self clearWakeInFlight];
         [self resetConversationToIdleNotifyEdge:YES];
         NSString *errCode = [json objectForKey:@"error"];
@@ -5608,7 +5661,8 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
 
     if ([msgType isEqualToString:@"action"]) {
         NSString *evTranscript = [json objectForKey:@"transcript"];
-        BOOL isEventAction = ([evTranscript isKindOfClass:[NSString class]] && [evTranscript hasPrefix:@"[event:"]);
+        id isEventObj = [json objectForKey:@"is_event"];
+        BOOL isEventAction = ([isEventObj isKindOfClass:[NSNumber class]] && [isEventObj boolValue]);
         NSString *respTurnId = [json objectForKey:@"turn_id"];
         const char *gateRejectReason = "unknown";
         if (!PATurnResponseGateShouldAccept(&_turnResponseGate,
@@ -5658,7 +5712,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                                  ([evTranscript isEqualToString:@"[event:spontaneous_roast]"] ||
                                   [evTranscript isEqualToString:@"[event:ignored_prompt]"]));
         if (!isProactiveRoast) {
-            [self registerUserActivityWithReason:@"edge_action"];
+            [self registerUserActivityWithReason:(isEventAction ? @"proactive_event" : @"edge_voice_turn")];
         }
 
         NSString *expr = [action objectForKey:@"expression"];
@@ -6694,15 +6748,26 @@ static void *SocketServerThread(void *arg) {
                         NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
 #if PA_STAGING_BUILD
                         NSString *defaultUrl = @PA_STAGING_EDGE_URL;
-                        urlStr = defaultUrl;
-                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
-                            edgeToken = [edgePrefs objectForKey:@"edge_token_staging"];
-                        }
-                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
-                            NSLog(@"[EdgeWS] ERROR: Staging build missing edge_token_staging for edge_connect; refusing production fallback.");
+                        NSString *requestedHost = (urlStr && [urlStr isKindOfClass:[NSString class]] && [urlStr length] > 0)
+                            ? [[[NSURL URLWithString:urlStr] host] lowercaseString]
+                            : nil;
+                        NSString *stagingHost = [[[NSURL URLWithString:defaultUrl] host] lowercaseString];
+                        NSString *plistStagingToken = [edgePrefs objectForKey:@"edge_token_staging"];
+                        const char *stagingErrReason = "unknown";
+                        if (PAStagingValidateEdgeConnect(requestedHost ? [requestedHost UTF8String] : NULL,
+                                                         stagingHost ? [stagingHost UTF8String] : NULL,
+                                                         ([edgeToken isKindOfClass:[NSString class]] ? [edgeToken UTF8String] : NULL),
+                                                         ([plistStagingToken isKindOfClass:[NSString class]] ? [plistStagingToken UTF8String] : NULL),
+                                                         &stagingErrReason)) {
+                            urlStr = defaultUrl;
+                            edgeToken = plistStagingToken;
+                        } else {
+                            NSString *errCodeStr = [NSString stringWithUTF8String:stagingErrReason];
+                            NSLog(@"[EdgeWS] ERROR: Staging edge_connect rejected (%@).", errCodeStr);
                             [response setObject:@"error" forKey:@"status"];
-                            [response setObject:@"missing_staging_edge_token" forKey:@"error"];
+                            [response setObject:errCodeStr forKey:@"error"];
                             urlStr = nil;
+                            edgeToken = nil;
                         }
 #else
                         NSString *defaultUrl = [edgePrefs objectForKey:@"edge_url"];

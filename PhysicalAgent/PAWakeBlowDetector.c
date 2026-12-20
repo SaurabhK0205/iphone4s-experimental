@@ -306,14 +306,75 @@ bool PATurnResponseGateShouldAccept(PATurnResponseGate *gate,
         if (rejectReasonOut) *rejectReasonOut = "no_pending_turn_or_timed_out";
         return false;
     }
-    if (incomingTurnId && incomingTurnId[0] != '\0' &&
-        gate->pendingTurnId[0] != '\0' &&
-        !PAStrEqual(incomingTurnId, gate->pendingTurnId)) {
-        if (rejectReasonOut) *rejectReasonOut = "turn_id_mismatch";
-        return false;
+    if (gate->pendingTurnId[0] != '\0') {
+        if (!incomingTurnId || incomingTurnId[0] == '\0') {
+            if (rejectReasonOut) *rejectReasonOut = "missing_turn_id";
+            return false;
+        }
+        if (!PAStrEqual(incomingTurnId, gate->pendingTurnId)) {
+            if (rejectReasonOut) *rejectReasonOut = "turn_id_mismatch";
+            return false;
+        }
     }
     gate->hasPendingTurn = false;
     gate->pendingTurnId[0] = '\0';
+    if (rejectReasonOut) *rejectReasonOut = "accepted";
+    return true;
+}
+
+bool PATurnResponseGateShouldAcceptTerminal(PATurnResponseGate *gate,
+                                            uint32_t sessionGen,
+                                            const char *incomingTurnId,
+                                            const char **rejectReasonOut) {
+    if (!gate) {
+        if (rejectReasonOut) *rejectReasonOut = "null_gate";
+        return false;
+    }
+    if (sessionGen != gate->activeSessionGen) {
+        if (rejectReasonOut) *rejectReasonOut = "session_mismatch";
+        return false;
+    }
+    if (!gate->hasPendingTurn) {
+        if (rejectReasonOut) *rejectReasonOut = "no_pending_turn";
+        return false;
+    }
+    if (gate->pendingTurnId[0] != '\0') {
+        if (!incomingTurnId || incomingTurnId[0] == '\0') {
+            if (rejectReasonOut) *rejectReasonOut = "missing_turn_id";
+            return false;
+        }
+        if (!PAStrEqual(incomingTurnId, gate->pendingTurnId)) {
+            if (rejectReasonOut) *rejectReasonOut = "turn_id_mismatch";
+            return false;
+        }
+    }
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+    if (rejectReasonOut) *rejectReasonOut = "accepted_terminal";
+    return true;
+}
+
+bool PAStagingValidateEdgeConnect(const char *requestedHost,
+                                  const char *stagingHost,
+                                  const char *callerToken,
+                                  const char *plistStagingToken,
+                                  const char **rejectReasonOut) {
+    if (!stagingHost || stagingHost[0] == '\0') {
+        if (rejectReasonOut) *rejectReasonOut = "missing_staging_host";
+        return false;
+    }
+    if (requestedHost && requestedHost[0] != '\0' && !PAStrEqual(requestedHost, stagingHost)) {
+        if (rejectReasonOut) *rejectReasonOut = "staging_url_mismatch";
+        return false;
+    }
+    if (!plistStagingToken || plistStagingToken[0] == '\0') {
+        if (rejectReasonOut) *rejectReasonOut = "missing_staging_edge_token";
+        return false;
+    }
+    if (callerToken && callerToken[0] != '\0' && !PAStrEqual(callerToken, plistStagingToken)) {
+        if (rejectReasonOut) *rejectReasonOut = "staging_token_mismatch";
+        return false;
+    }
     if (rejectReasonOut) *rejectReasonOut = "accepted";
     return true;
 }

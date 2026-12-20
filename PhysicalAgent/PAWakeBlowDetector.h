@@ -107,6 +107,15 @@ bool PATurnResponseGateShouldAccept(PATurnResponseGate *gate,
                                     bool isEventAction,
                                     const char *incomingTurnId,
                                     const char **rejectReasonOut);
+bool PATurnResponseGateShouldAcceptTerminal(PATurnResponseGate *gate,
+                                            uint32_t sessionGen,
+                                            const char *incomingTurnId,
+                                            const char **rejectReasonOut);
+bool PAStagingValidateEdgeConnect(const char *requestedHost,
+                                  const char *stagingHost,
+                                  const char *callerToken,
+                                  const char *plistStagingToken,
+                                  const char **rejectReasonOut);
 
 // AmbientIdle UIKit dimming calculation (preserves touch delivery on iOS 6.1.3).
 float PAAmbientIdleDimmedBrightness(float activeBrightness);
