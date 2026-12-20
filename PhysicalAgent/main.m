@@ -4483,6 +4483,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [payload setObject:@(YES) forKey:@"include_tts"];
         if (text) [payload setObject:text forKey:@"text"];
         if ([_edgeClient sendJSON:payload]) {
+            _edgeTtsSeq++;
             PATurnResponseGateOnTurnStart(&_turnResponseGate, (uint32_t)_edgeSessionGen, [turnId UTF8String]);
             return YES;
         }
@@ -5120,6 +5121,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                           self->_edgeWakeCheckSupported &&
                           sendWakeGen == self->_wakeGen);
             if (valid && [targetClient sendJSON:payload]) {
+                self->_edgeTtsSeq++;
                 uint32_t turnGen = PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
                 if (self->_wakeResponseTimer) {
                     [self->_wakeResponseTimer invalidate];
@@ -5415,6 +5417,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                         [(NSMutableDictionary *)finalPayload setObject:visionTurnId forKey:@"turn_id"];
                         sent = [retainedClient sendJSON:finalPayload];
                         if (sent) {
+                            blockSelf->_edgeTtsSeq++;
                             visionTurnGen = PATurnResponseGateOnTurnStart(&blockSelf->_turnResponseGate, (uint32_t)targetGen, [visionTurnId UTF8String]);
                         }
                     }
@@ -5671,6 +5674,10 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                                             ([respTurnId isKindOfClass:[NSString class]] ? [respTurnId UTF8String] : NULL),
                                             &gateRejectReason)) {
             NSLog(@"[EdgeWS] Dropped stale action (reason=%s)", gateRejectReason);
+            return;
+        }
+        if (isEventAction && (_turnResponseGate.hasPendingTurn || _isSpeaking || (_audioPlayer && [_audioPlayer isPlaying]))) {
+            NSLog(@"[EdgeWS] Dropped proactive event action during active turn/playback");
             return;
         }
         [self clearWakeInFlight];

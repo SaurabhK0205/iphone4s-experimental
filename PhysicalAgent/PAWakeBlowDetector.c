@@ -380,6 +380,9 @@ bool PAStagingValidateEdgeConnect(const char *requestedHost,
 }
 
 float PAAmbientIdleDimmedBrightness(float activeBrightness) {
+    if (isfinite(activeBrightness) && activeBrightness >= 0.0f && activeBrightness < 0.05f) {
+        return activeBrightness;
+    }
     float base = (isfinite(activeBrightness) && activeBrightness >= 0.05f && activeBrightness <= 1.0f)
         ? activeBrightness
         : 0.85f;

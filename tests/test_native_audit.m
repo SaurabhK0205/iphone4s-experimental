@@ -788,9 +788,11 @@ static void testAmbientIdleDimmingAndContracts(void) {
     float d1 = PAAmbientIdleDimmedBrightness(1.0f);
     float d2 = PAAmbientIdleDimmedBrightness(0.2f);
     float d3 = PAAmbientIdleDimmedBrightness(NAN);
+    float d4 = PAAmbientIdleDimmedBrightness(0.0f);
     ASSERT_TRUE(fabsf(d1 - 0.20f) < 0.001f, "1.0 active brightness dims to 0.20");
     ASSERT_TRUE(fabsf(d2 - 0.08f) < 0.001f, "low active brightness clamps to >=0.08");
     ASSERT_TRUE(fabsf(d3 - 0.17f) < 0.001f, "NaN falls back to 0.85 * 0.20 = 0.17");
+    ASSERT_TRUE(fabsf(d4 - 0.0f) < 0.001f, "0.0 dark screen remains 0.0 in AmbientIdle");
 
     // Absence & cooldown constants remain 1800s
     ASSERT_TRUE(fabs(kWakeAbsenceMinSeconds - 1800.0) < 0.001, "absence threshold remains 1800s");
@@ -807,12 +809,16 @@ static void testAmbientIdleDimmingAndContracts(void) {
                     "AmbientIdle must use UIKit brightness dimming");
         ASSERT_TRUE([mainSrc rangeOfString:@"ApplyDisplayBacklightFactor(0.01f, 0.25f)"].location != NSNotFound,
                     "ObsidianStandby must retain deep standby BackBoard dimming");
-        ASSERT_TRUE([mainSrc rangeOfString:@"[UIScreen mainScreen].brightness = _activeBrightness"].location != NSNotFound,
-                    "Active transition must restore _activeBrightness");
+        NSRange actRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateActive"];
         NSRange ambRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateAmbientIdle"];
         NSRange obsRange = [mainSrc rangeOfString:@"newState == MonolithPowerStateObsidianStandby"];
-        ASSERT_TRUE(ambRange.location != NSNotFound && obsRange.location != NSNotFound && obsRange.location > ambRange.location,
-                    "AmbientIdle and ObsidianStandby blocks located");
+        ASSERT_TRUE(actRange.location != NSNotFound && ambRange.location != NSNotFound && obsRange.location != NSNotFound && ambRange.location > actRange.location && obsRange.location > ambRange.location,
+                    "Active, AmbientIdle, and ObsidianStandby blocks located");
+        if (actRange.location != NSNotFound && ambRange.location > actRange.location) {
+            NSString *actBlock = [mainSrc substringWithRange:NSMakeRange(actRange.location, ambRange.location - actRange.location)];
+            ASSERT_TRUE([actBlock rangeOfString:@"[UIScreen mainScreen].brightness = _activeBrightness"].location != NSNotFound,
+                        "Active transition must restore _activeBrightness");
+        }
         if (ambRange.location != NSNotFound && obsRange.location > ambRange.location) {
             NSString *ambBlock = [mainSrc substringWithRange:NSMakeRange(ambRange.location, obsRange.location - ambRange.location)];
             ASSERT_TRUE([ambBlock rangeOfString:@"ApplyDisplayBacklightFactor"].location == NSNotFound,

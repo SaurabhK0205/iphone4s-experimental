@@ -1100,6 +1100,23 @@ test("Multi-turn conversation continuity policy: substantive statements, explici
       }),
       { expectReply: true, endConversation: false }
     );
+    // Explicit end_conversation flag and sleep expression terminate even on non-farewell transcripts
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Okay, got it.",
+        action: { speech: "Standing by.", expression: "neutral", end_conversation: true, expect_reply: true },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: false, endConversation: true }
+    );
+    assert.deepEqual(
+      edge.resolveTurnFollowUpExpectation({
+        transcript: "Good talking to you.",
+        action: { speech: "Resting now.", expression: "sleep", expect_reply: true },
+        skipInitialCaptureTts: false,
+      }),
+      { expectReply: false, endConversation: true }
+    );
 
     // G. Farewell detection handles mentions, negations, and questions without false positives
     assert.equal(edge.isUserEndingConversation("Don't say goodbye yet."), false);
