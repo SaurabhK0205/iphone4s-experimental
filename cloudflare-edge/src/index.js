@@ -214,7 +214,7 @@ function buildSystemPrompt(personality, context = {}) {
     `2. Strict Anti-AI-Slop: NEVER use em-dash characters. Never apologize sycophantically. Never write conversational filler or generic assistant greetings.\n` +
     `3. Spoken Brevity & No Unsolicited Status Reports: Keep the 'speech' field concise (1 to 2 punchy sentences, ideally under 200 characters) because it will be spoken out loud. NEVER recite battery percentage, storage, free RAM, or 'All systems nominal' unless the user explicitly asks for a status/system/battery/storage report.\n` +
     `4. Physical Reflexes: You control a real physical iPhone 4S with animated retina vector eyes, front and rear cameras, an LED torch, and haptics.\n` +
-    `5. Voice Commands & Follow-Ups: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "what is this", "capture a photo of this object"), ALWAYS set BOTH "capture_camera" (choose "back" unless they specified front/selfie or both) AND "inspect_after_capture": true, and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your traits, set "set_personality" using exact keys (humor_percent, honesty_percent, sarcasm_percent, curiosity_percent, mischief_percent, sociability_percent, patience_percent, irritability_percent, familiarity_percent) and 0..100 integer values. Set "expect_reply": true ONLY if your response asks the user a direct question or expects an immediate follow-up answer.\n` +
+    `5. Voice Commands & Follow-Ups: When the user asks to take a selfie or front photo, set "capture_camera": "front". When they ask to use the rear/back camera, set "capture_camera": "back". When they ask for both cameras, set "capture_camera": "both". Whenever they ask you to look at, identify, describe, inspect, or tell them about what is in front of a camera (e.g. "look at what I'm holding", "what is this", "capture a photo of this object"), ALWAYS set BOTH "capture_camera" (choose "back" unless they specified front/selfie or both) AND "inspect_after_capture": true, and keep "speech" brief like "Taking a look." (otherwise set "inspect_after_capture": false). When they ask to adjust your traits, set "set_personality" using exact keys (humor_percent, honesty_percent, sarcasm_percent, curiosity_percent, mischief_percent, sociability_percent, patience_percent, irritability_percent, familiarity_percent) and 0..100 integer values. Set "expect_reply": true when asking a question or inviting an immediate follow-up. Set "end_conversation": true ONLY when the user explicitly says goodbye, asks you to stop listening, or the conversation is clearly finished.\n` +
     `6. Output Format: You MUST reply ONLY with a valid JSON object matching this exact schema:\n` +
     `{\n` +
     `  "speech": "Text to be spoken aloud by TARS",\n` +
@@ -225,6 +225,7 @@ function buildSystemPrompt(personality, context = {}) {
     `  "capture_camera": "front" | "back" | "both" | null,\n` +
     `  "inspect_after_capture": false,\n` +
     `  "expect_reply": false,\n` +
+    `  "end_conversation": false,\n` +
     `  "set_personality": { "humor_percent": 50 } | null,\n` +
     `  "remember": "Optional short fact user shared (<=200 chars) or null",\n` +
     `  "set_preference": { "key": "pref_name", "value": "pref_value" } | null\n` +
@@ -320,9 +321,57 @@ function normalizeTarsAction(rawText) {
       action.set_preference = { key: k, value: rawV };
     }
   }
-  action.expect_reply = parsed.expect_reply === true || speech.trim().endsWith("?");
+  const endConversation = parsed.end_conversation === true || expression === "sleep";
+  action.end_conversation = endConversation;
+  action.expect_reply = !endConversation && (parsed.expect_reply === true || speech.trim().endsWith("?"));
 
   return action;
+}
+
+function isUserEndingConversation(transcript) {
+  const norm = String(transcript || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9'\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return false;
+  if (/^(bye|goodbye|good bye|good night|goodnight|see you|see ya|later|that'?s all|that is all|nothing else|never ?mind|stop listening|end conversation|we'?re done|i'?m done)(\s+tars)?$/.test(norm)) {
+    return true;
+  }
+  return /\b(goodbye|bye tars|stop listening|end conversation|that'?s all for now|talk to you later)\b/.test(norm);
+}
+
+function isTarsEndingConversation(speech) {
+  const norm = String(speech || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9'\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return false;
+  if (/^(bye|goodbye|good bye|good night|goodnight|signing off|standing by|going back to sleep|talk to you later|see you later)\b/.test(norm)) {
+    return true;
+  }
+  return /\b(signing off|going back to sleep|ending (?:the )?conversation|talk to you later)\b/.test(norm);
+}
+
+function resolveTurnFollowUpExpectation({ transcript, action, skipInitialCaptureTts }) {
+  if (skipInitialCaptureTts) {
+    return { expectReply: false, endConversation: false };
+  }
+  const explicitEnd = Boolean(
+    action?.end_conversation === true ||
+    action?.expression === "sleep" ||
+    isUserEndingConversation(transcript) ||
+    isTarsEndingConversation(action?.speech)
+  );
+  if (explicitEnd) {
+    return { expectReply: false, endConversation: true };
+  }
+  const substantiveSpeech = typeof action?.speech === "string" && action.speech.trim().length > 0;
+  return {
+    expectReply: Boolean(action?.expect_reply === true || substantiveSpeech),
+    endConversation: false,
+  };
 }
 
 function uint8ArrayToBase64(bytes) {
@@ -734,7 +783,7 @@ async function transcribeAudioCascade(audioBytes, env, options = {}) {
   for (const runStage of stages) {
     try {
       const text = await runStage();
-      if (typeof text === "string" && text.trim()) {
+      if (typeof text === "string") {
         return text.trim();
       }
     } catch (err) {
@@ -2090,6 +2139,13 @@ export class TarsSession extends DurableObject {
           result.action.capture_camera &&
           result.action.inspect_after_capture
         );
+        const followUp = resolveTurnFollowUpExpectation({
+          transcript,
+          action: result.action,
+          skipInitialCaptureTts,
+        });
+        result.action.expect_reply = followUp.expectReply;
+        result.action.end_conversation = followUp.endConversation;
         const shouldTts = msg.include_tts !== false && !skipInitialCaptureTts;
         const ttsStartMs = Date.now();
         const synthTurnFn = typeof this.env?.synthesizeSpeech === "function"
@@ -2134,6 +2190,7 @@ export class TarsSession extends DurableObject {
 
         safeSend({
           type: "action",
+          ...(turnId ? { turn_id: turnId } : {}),
           transcript,
           action: result.action,
           provider: result.provider,
@@ -2210,9 +2267,16 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/health") {
+      const workerName = typeof env?.TARS_WORKER_NAME === "string" && env.TARS_WORKER_NAME.trim()
+        ? env.TARS_WORKER_NAME.trim()
+        : "tars-physical-agent-edge";
+      const environment = typeof env?.TARS_ENV === "string" && env.TARS_ENV.trim()
+        ? env.TARS_ENV.trim()
+        : "production";
       return jsonResponse({
         status: "ok",
-        worker: "tars-physical-agent-edge",
+        worker: workerName,
+        environment,
         hibernation: true,
         kv_bound: Boolean(env.TARS_STATE),
         ai_bound: Boolean(env.AI),
@@ -2323,4 +2387,8 @@ export {
   DEFAULT_PERSONALITY,
   transcribeWithGroq,
   transcribeWithCloudflareModel,
+  transcribeAudioCascade,
+  isUserEndingConversation,
+  isTarsEndingConversation,
+  resolveTurnFollowUpExpectation,
 };

@@ -1,6 +1,7 @@
 #include "PAWakeBlowDetector.h"
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 void PAMicBlowStateReset(PAMicBlowState *state, uint32_t generation) {
     if (!state) return;
@@ -93,4 +94,236 @@ PAMicBlowDecision PAMicBlowEvaluateBuffer(PAMicBlowState *state,
     state->streak = 0;
     state->needsRearm = false;
     return decision;
+}
+
+static bool PAWakeIsZcrSpeechLike(float zcrRatio) {
+    return isfinite(zcrRatio) &&
+           (zcrRatio >= kWakeSpeechZcrMin) &&
+           (zcrRatio <= kWakeSpeechZcrMax);
+}
+
+void PAWakeSpeechGateReset(PAWakeSpeechGateState *state) {
+    if (!state) return;
+    state->consecutiveSpeechBuffers = 0;
+    state->maxConsecutiveSpeechBuffers = 0;
+    state->activeVoiceSamples = 0;
+    state->peakDBFS = -96.0f;
+}
+
+void PAWakeSpeechGateOnset(PAWakeSpeechGateState *state,
+                           PAMicBlowMetrics metrics,
+                           uint32_t sampleCount) {
+    if (!state) return;
+    PAWakeSpeechGateReset(state);
+    state->peakDBFS = isfinite(metrics.dbfs) ? metrics.dbfs : -96.0f;
+    state->activeVoiceSamples = sampleCount;
+    if (PAWakeIsZcrSpeechLike(metrics.zcrRatio)) {
+        state->consecutiveSpeechBuffers = 1;
+        state->maxConsecutiveSpeechBuffers = 1;
+    }
+}
+
+PAWakeSpeechGateStepResult PAWakeSpeechGateStep(PAWakeSpeechGateState *state,
+                                                PAMicBlowMetrics metrics,
+                                                float holdDB,
+                                                uint32_t sampleCount) {
+    PAWakeSpeechGateStepResult result = { false, false, false, 0, 0, 0 };
+    if (!state) return result;
+
+    if (isfinite(metrics.dbfs) && metrics.dbfs > state->peakDBFS) {
+        state->peakDBFS = metrics.dbfs;
+    }
+
+    result.isEnergyActive = isfinite(metrics.dbfs) &&
+                            isfinite(holdDB) &&
+                            (metrics.dbfs >= holdDB);
+    result.isZcrSpeechLike = PAWakeIsZcrSpeechLike(metrics.zcrRatio);
+    result.isSpeechQualifying = result.isEnergyActive && result.isZcrSpeechLike;
+
+    if (result.isEnergyActive) {
+        if (UINT32_MAX - state->activeVoiceSamples >= sampleCount) {
+            state->activeVoiceSamples += sampleCount;
+        } else {
+            state->activeVoiceSamples = UINT32_MAX;
+        }
+    }
+
+    if (result.isSpeechQualifying) {
+        state->consecutiveSpeechBuffers++;
+        if (state->consecutiveSpeechBuffers > state->maxConsecutiveSpeechBuffers) {
+            state->maxConsecutiveSpeechBuffers = state->consecutiveSpeechBuffers;
+        }
+    } else {
+        state->consecutiveSpeechBuffers = 0;
+    }
+
+    result.consecutiveSpeechBuffers = state->consecutiveSpeechBuffers;
+    result.maxConsecutiveSpeechBuffers = state->maxConsecutiveSpeechBuffers;
+    result.activeVoiceSamples = state->activeVoiceSamples;
+    return result;
+}
+
+bool PAWakeSpeechGateShouldAccept(const PAWakeSpeechGateState *state,
+                                  uint32_t minVoicedSamples,
+                                  uint32_t minConsecutiveBuffers,
+                                  const char **rejectReasonOut) {
+    if (!state) {
+        if (rejectReasonOut) *rejectReasonOut = "null_state";
+        return false;
+    }
+
+    bool enoughSamples = (state->activeVoiceSamples >= minVoicedSamples);
+    bool enoughStreak = (state->maxConsecutiveSpeechBuffers >= minConsecutiveBuffers);
+    if (enoughSamples && enoughStreak) {
+        if (rejectReasonOut) *rejectReasonOut = "accepted";
+        return true;
+    }
+
+    if (!enoughSamples && !enoughStreak) {
+        if (rejectReasonOut) *rejectReasonOut = "short_duration_and_low_streak";
+    } else if (!enoughSamples) {
+        if (rejectReasonOut) *rejectReasonOut = "insufficient_voiced_samples";
+    } else {
+        if (rejectReasonOut) *rejectReasonOut = "insufficient_consecutive_speech";
+    }
+    return false;
+}
+
+static bool PAStrEqual(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+PAWakeIntentClass PAWakeClassifyIntent(const char *reason) {
+    if (!reason || reason[0] == '\0') {
+        return PAWakeIntentPassive;
+    }
+    if (PAStrEqual(reason, "screen_touch") ||
+        PAStrEqual(reason, "foreground") ||
+        PAStrEqual(reason, "edge_voice_turn")) {
+        return PAWakeIntentIntentional;
+    }
+    return PAWakeIntentPassive;
+}
+
+bool PAWakeShouldEmitAbsenceReturn(bool fromStandbyOrAmbientIdle,
+                                   PAWakeIntentClass intent,
+                                   double nowSec,
+                                   double prevUserInteractionSec,
+                                   double lastPresenceQuipSec,
+                                   double minAbsenceSec,
+                                   double cooldownSec) {
+    if (!fromStandbyOrAmbientIdle) return false;
+    if (intent != PAWakeIntentIntentional) return false;
+    if (!isfinite(nowSec) || !isfinite(prevUserInteractionSec) || prevUserInteractionSec <= 0.0) {
+        return false;
+    }
+    if ((nowSec - prevUserInteractionSec) < minAbsenceSec) {
+        return false;
+    }
+    if (isfinite(lastPresenceQuipSec) && lastPresenceQuipSec > 0.0 &&
+        (nowSec - lastPresenceQuipSec) < cooldownSec) {
+        return false;
+    }
+    return true;
+}
+
+static void PACopyTurnId(char *dst, size_t dstSize, const char *src) {
+    if (!dst || dstSize == 0) return;
+    if (!src || src[0] == '\0') {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; i + 1 < dstSize && src[i] != '\0'; i++) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+void PATurnResponseGateReset(PATurnResponseGate *gate, uint32_t sessionGen) {
+    if (!gate) return;
+    gate->activeSessionGen = sessionGen;
+    gate->activeTurnGen = 0;
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+}
+
+void PATurnResponseGateOnReconnect(PATurnResponseGate *gate, uint32_t sessionGen) {
+    if (!gate) return;
+    gate->activeSessionGen = sessionGen;
+    gate->activeTurnGen++;
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+}
+
+uint32_t PATurnResponseGateOnTurnStart(PATurnResponseGate *gate, uint32_t sessionGen, const char *turnId) {
+    if (!gate) return 0;
+    gate->activeSessionGen = sessionGen;
+    gate->activeTurnGen++;
+    gate->hasPendingTurn = true;
+    PACopyTurnId(gate->pendingTurnId, sizeof(gate->pendingTurnId), turnId);
+    return gate->activeTurnGen;
+}
+
+void PATurnResponseGateOnTimeout(PATurnResponseGate *gate) {
+    if (!gate) return;
+    gate->activeTurnGen++;
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+}
+
+void PATurnResponseGateOnExplicitEnd(PATurnResponseGate *gate) {
+    if (!gate) return;
+    gate->activeTurnGen++;
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+}
+
+bool PATurnResponseGateShouldAccept(PATurnResponseGate *gate,
+                                    uint32_t sessionGen,
+                                    bool isEventAction,
+                                    const char *incomingTurnId,
+                                    const char **rejectReasonOut) {
+    if (!gate) {
+        if (rejectReasonOut) *rejectReasonOut = "null_gate";
+        return false;
+    }
+    if (sessionGen != gate->activeSessionGen) {
+        if (rejectReasonOut) *rejectReasonOut = "session_mismatch";
+        return false;
+    }
+    if (isEventAction) {
+        if (rejectReasonOut) *rejectReasonOut = "accepted_event";
+        return true;
+    }
+    if (!gate->hasPendingTurn) {
+        if (rejectReasonOut) *rejectReasonOut = "no_pending_turn_or_timed_out";
+        return false;
+    }
+    if (incomingTurnId && incomingTurnId[0] != '\0' &&
+        gate->pendingTurnId[0] != '\0' &&
+        !PAStrEqual(incomingTurnId, gate->pendingTurnId)) {
+        if (rejectReasonOut) *rejectReasonOut = "turn_id_mismatch";
+        return false;
+    }
+    gate->hasPendingTurn = false;
+    gate->pendingTurnId[0] = '\0';
+    if (rejectReasonOut) *rejectReasonOut = "accepted";
+    return true;
+}
+
+float PAAmbientIdleDimmedBrightness(float activeBrightness) {
+    float base = (isfinite(activeBrightness) && activeBrightness >= 0.05f && activeBrightness <= 1.0f)
+        ? activeBrightness
+        : 0.85f;
+    float dimmed = base * 0.20f;
+    if (dimmed < 0.08f) dimmed = 0.08f;
+    if (dimmed > 0.22f) dimmed = 0.22f;
+    return dimmed;
 }

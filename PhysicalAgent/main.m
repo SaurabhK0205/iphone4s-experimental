@@ -18,6 +18,14 @@
 #include <dlfcn.h>
 #include <notify.h>
 
+#ifndef PA_STAGING_BUILD
+#define PA_STAGING_BUILD 0
+#endif
+
+#ifndef PA_STAGING_EDGE_URL
+#define PA_STAGING_EDGE_URL "wss://tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary"
+#endif
+
 // ========================================================
 // 1. ATMOSPHERIC CANVAS DEPTH (Pure Obsidian Black Canvas)
 // ========================================================
@@ -1234,6 +1242,8 @@ typedef enum {
     NSDictionary *_cachedPreferences;
     NSTimeInterval _identitySyncedAt;
     NSTimeInterval _lastPresenceQuipTime;
+    NSTimeInterval _lastUserInteractionTime;
+    PATurnResponseGate _turnResponseGate;
 
     // Step 2: Local Behaviour Engine (deterministic, offline-capable)
     float _localAnnoyance;
@@ -1270,12 +1280,12 @@ typedef enum {
     NSUInteger _wakeRingFilled;
     NSUInteger _wakeTriggerRingPos;
     NSUInteger _wakeSpeechSampleCount;
-    NSUInteger _wakeActiveVoiceSamples;
     NSTimeInterval _wakeLastVoiceTime;
     NSTimer *_wakeRestartTimer;
     NSTimer *_wakeResponseTimer;
     NSUInteger _wakeGen;
     PAMicBlowState _micBlowState;
+    PAWakeSpeechGateState _wakeSpeechGateState;
     float _wakeNoiseFloorDB;
     float _wakePeakSpeechDB;
     BOOL _edgeWakeCheckSupported;
@@ -1628,6 +1638,8 @@ typedef enum {
     _lastShakeTime = 0.0;
     _powerState = MonolithPowerStateActive;
     _lastActivityTime = CACurrentMediaTime();
+    _lastUserInteractionTime = _lastActivityTime;
+    PATurnResponseGateReset(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     _idleTimeoutSeconds = 180.0;
     _standbyTimeoutSeconds = 360.0;
     if (_lastWakeReason) {
@@ -1713,12 +1725,21 @@ typedef enum {
     _edgeClient.delegate = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+#if PA_STAGING_BUILD
+        NSString *edgeURL = @PA_STAGING_EDGE_URL;
+        NSString *edgeToken = [edgePrefs objectForKey:@"edge_token_staging"];
+        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
+            NSLog(@"[EdgeWS] ERROR: Staging build missing edge_token_staging in com.physicalagent.edge.plist; refusing production fallback.");
+            edgeToken = nil;
+        }
+#else
         NSString *edgeToken = [edgePrefs objectForKey:@"edge_token"];
         if (![edgeToken isKindOfClass:[NSString class]]) edgeToken = nil;
         NSString *edgeURL = [edgePrefs objectForKey:@"edge_url"];
         if (![edgeURL isKindOfClass:[NSString class]] || [edgeURL length] == 0) {
             edgeURL = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
         }
+#endif
         NSDictionary *cachedIdentity = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.identity.plist"];
         NSDictionary *cachedPers = [cachedIdentity objectForKey:@"personality"];
         NSDictionary *cachedMood = [cachedIdentity objectForKey:@"mood"];
@@ -1761,7 +1782,15 @@ typedef enum {
                 self->_hudMetaLabel.text = [NSString stringWithFormat:@"H%ld | %@", (long)hPct, [vSpk uppercaseString]];
             }
             if (self->_edgeSessionGen == 0) {
+#if PA_STAGING_BUILD
+                if (!tokCopy || [tokCopy length] == 0) {
+                    [self setStatusTitle:@"EDGE STAGING // ERROR" subtitle:@"Missing edge_token_staging"];
+                } else {
+                    [self connectEdgeURL:urlCopy token:tokCopy];
+                }
+#else
                 [self connectEdgeURL:urlCopy token:tokCopy];
+#endif
             }
             [urlCopy release];
             [tokCopy release];
@@ -3486,15 +3515,20 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 }
 
 - (void)registerUserActivityWithReason:(NSString *)reason {
-    _lastActivityTime = CACurrentMediaTime();
-    if ([reason isEqualToString:@"screen_touch"] ||
-        [reason isEqualToString:@"remote_command"] ||
-        [reason isEqualToString:@"edge_action"]) {
+    NSTimeInterval now = CACurrentMediaTime();
+    _lastActivityTime = now;
+    NSString *reasonStr = reason ? reason : @"activity";
+    PAWakeIntentClass intent = PAWakeClassifyIntent([reasonStr UTF8String]);
+    if ([reasonStr isEqualToString:@"screen_touch"] ||
+        [reasonStr isEqualToString:@"remote_command"] ||
+        [reasonStr isEqualToString:@"edge_action"]) {
         _ignoreStreak = 0;
         _pendingProactiveResponse = NO;
     }
     if (_powerState != MonolithPowerStateActive) {
-        [self transitionToPowerState:MonolithPowerStateActive reason:(reason ? reason : @"activity")];
+        [self transitionToPowerState:MonolithPowerStateActive reason:reasonStr];
+    } else if (intent == PAWakeIntentIntentional) {
+        _lastUserInteractionTime = now;
     }
 }
 
@@ -3530,20 +3564,37 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     }
 }
 
+static const char *PAPowerStateName(MonolithPowerState state) {
+    switch (state) {
+        case MonolithPowerStateActive: return "Active";
+        case MonolithPowerStateAmbientIdle: return "AmbientIdle";
+        case MonolithPowerStateObsidianStandby: return "ObsidianStandby";
+        default: return "Unknown";
+    }
+}
+
 - (void)transitionToPowerState:(MonolithPowerState)newState reason:(NSString *)reason {
-    NSTimeInterval prevActivity = _lastActivityTime;
     if (_powerState == newState) return;
     MonolithPowerState prevState = _powerState;
     _powerState = newState;
 
-    NSString *reasonStr = reason ? reason : @"system";
+    NSString *reasonStr = (reason && [reason length] > 0) ? reason : @"unknown";
     if (newState == MonolithPowerStateActive) {
+        NSTimeInterval now = CACurrentMediaTime();
+        NSTimeInterval prevUserInteraction = _lastUserInteractionTime;
+        PAWakeIntentClass intent = PAWakeClassifyIntent([reasonStr UTF8String]);
         [_lastWakeReason release];
         _lastWakeReason = [reasonStr copy];
-        _lastActivityTime = CACurrentMediaTime();
+        _lastActivityTime = now;
+        if (intent == PAWakeIntentIntentional) {
+            _lastUserInteractionTime = now;
+        }
+        NSLog(@"[Power] Woke from %s -> %s (reason=%@)",
+              PAPowerStateName(prevState), PAPowerStateName(newState), reasonStr);
 
         _currentBacklightFactor = 1.0f;
         ForceUnblankDisplay(_activeBrightness);
+        [UIScreen mainScreen].brightness = _activeBrightness;
         if (_proceduralDisplayLink) {
             _proceduralDisplayLink.paused = NO;
         }
@@ -3565,25 +3616,31 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
             }
         } completion:nil];
 
-        if (prevState == MonolithPowerStateObsidianStandby) {
+        BOOL fromStandbyOrAmbient = (prevState == MonolithPowerStateObsidianStandby || prevState == MonolithPowerStateAmbientIdle);
+        BOOL shouldEmitAbsence = PAWakeShouldEmitAbsenceReturn(fromStandbyOrAmbient,
+                                                               intent,
+                                                               now,
+                                                               prevUserInteraction,
+                                                               _lastPresenceQuipTime,
+                                                               kWakeAbsenceMinSeconds,
+                                                               kWakeAbsenceCooldownSeconds);
+        if (prevState == MonolithPowerStateObsidianStandby && intent == PAWakeIntentIntentional) {
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
             [self playSoundNamed:@"tock"];
-            _lastPresenceQuipTime = CACurrentMediaTime();
+        }
+        if (shouldEmitAbsence) {
+            _lastPresenceQuipTime = now;
             [self emitEdgeEvent:@"absence_return" requestQuip:YES];
-        } else if (prevState == MonolithPowerStateAmbientIdle && (CACurrentMediaTime() - prevActivity) >= 1800.0) {
-            NSTimeInterval now = CACurrentMediaTime();
-            if (_lastPresenceQuipTime == 0.0 || (now - _lastPresenceQuipTime) >= 1800.0) {
-                _lastPresenceQuipTime = now;
-                [self emitEdgeEvent:@"absence_return" requestQuip:YES];
-            }
         }
         [self setExpression:@"neutral" duration:0.22];
         [self lookAtX:0.0f y:0.0f duration:0.20];
         [self setStatusTitle:@"TARS // ONLINE" subtitle:[NSString stringWithFormat:@"Wake: %@", reasonStr]];
         [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateAmbientIdle) {
-        _currentBacklightFactor = ClampF(0.15f / MAX(0.30f, _activeBrightness), 0.12f, 0.35f);
-        ApplyDisplayBacklightFactor(_currentBacklightFactor, 0.35f);
+        // Dim via UIKit brightness and layer alpha so iOS 6.1.3 keeps touch delivery active.
+        float ambientBrightness = PAAmbientIdleDimmedBrightness(_activeBrightness);
+        _currentBacklightFactor = ClampF(ambientBrightness / MAX(0.30f, _activeBrightness), 0.12f, 0.35f);
+        [UIScreen mainScreen].brightness = ambientBrightness;
         if (_proceduralDisplayLink) {
             _proceduralDisplayLink.paused = NO;
         }
@@ -3600,9 +3657,9 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
         __block DeskCompanionViewController *blockSelf = self;
         [UIView animateWithDuration:0.25 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
             if (!blockSelf) return;
-            blockSelf->_eyeContainer.alpha = 1.0f;
-            blockSelf->_scanlineOverlay.alpha = 1.0f;
-            CGFloat hudAlpha = blockSelf->_zenMode ? 0.0f : 1.0f;
+            blockSelf->_eyeContainer.alpha = 0.28f;
+            blockSelf->_scanlineOverlay.alpha = 0.35f;
+            CGFloat hudAlpha = blockSelf->_zenMode ? 0.0f : 0.35f;
             blockSelf->_statusBarPill.alpha = hudAlpha;
             blockSelf->_thoughtCard.alpha = hudAlpha;
         } completion:nil];
@@ -4277,6 +4334,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)connectEdgeURL:(NSString *)urlString token:(NSString *)token {
     _edgeSessionGen++;
+    _edgeTtsSeq++;
+    PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     if (!_edgeClient) {
         _edgeClient = [[PAEdgeWebSocketClient alloc] init];
         _edgeClient.delegate = self;
@@ -4287,6 +4346,8 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
 - (void)disconnectEdge {
     _edgeSessionGen++;
+    _edgeTtsSeq++;
+    PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     if (_edgeClient) {
         [_edgeClient disconnect];
     }
@@ -4408,11 +4469,20 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
     [self setExpression:@"thinking"];
 
     if (!withVision) {
+        NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
+                            (_launchTurnPrefix ? _launchTurnPrefix : @"0"),
+                            (unsigned long)_edgeSessionGen,
+                            (unsigned long)(++_turnCounter)];
         NSMutableDictionary *payload = [NSMutableDictionary dictionary];
         [payload setObject:@"turn" forKey:@"type"];
+        [payload setObject:turnId forKey:@"turn_id"];
         [payload setObject:@(YES) forKey:@"include_tts"];
         if (text) [payload setObject:text forKey:@"text"];
-        return [_edgeClient sendJSON:payload];
+        if ([_edgeClient sendJSON:payload]) {
+            PATurnResponseGateOnTurnStart(&_turnResponseGate, (uint32_t)_edgeSessionGen, [turnId UTF8String]);
+            return YES;
+        }
+        return NO;
     }
 
     NSString *cam = ([camera isKindOfClass:[NSString class]] && [camera isEqualToString:@"back"]) ? @"back" : @"front";
@@ -4463,7 +4533,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
-                    [targetClient sendJSON:payload];
+                    NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
+                                        (self->_launchTurnPrefix ? self->_launchTurnPrefix : @"0"),
+                                        (unsigned long)targetGen,
+                                        (unsigned long)(++self->_turnCounter)];
+                    [payload setObject:turnId forKey:@"turn_id"];
+                    if ([targetClient sendJSON:payload]) {
+                        PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
+                    }
                 }
             });
         });
@@ -4530,7 +4607,14 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (targetGen == self->_edgeSessionGen && targetClient == self->_edgeClient && targetClient.isConnected) {
-                    [targetClient sendJSON:payload];
+                    NSString *turnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
+                                        (self->_launchTurnPrefix ? self->_launchTurnPrefix : @"0"),
+                                        (unsigned long)targetGen,
+                                        (unsigned long)(++self->_turnCounter)];
+                    [payload setObject:turnId forKey:@"turn_id"];
+                    if ([targetClient sendJSON:payload]) {
+                        PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
+                    }
                 }
             });
         });
@@ -4641,7 +4725,7 @@ static float ComputeMeanLuminanceFromJPEGData(NSData *jpegData) {
 #define kWakePreRollSamples 6400
 #define kWakeMaxUtteranceSamples 240000
 #define kWakeLongUtteranceSamples 40000
-#define kWakeMinVoicedSamples 2400
+#define kWakeMinVoicedSamples 4800 // 300ms minimum voiced audio before cloud wake check
 #define kWakeSilenceTimeoutShortSec 1.0
 #define kWakeSilenceTimeoutLongSec 1.5
 #define kWakeResponseTimeoutSec 20.0
@@ -4719,6 +4803,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 
 - (void)resetConversationToIdleNotifyEdge:(BOOL)notifyEdge {
     _pendingExpectReply = NO;
+    PATurnResponseGateOnExplicitEnd(&_turnResponseGate);
     BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
@@ -4758,8 +4843,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         if (_wakeSpeechActive) {
             _wakeSpeechActive = NO;
             _wakeSpeechSampleCount = 0;
-            _wakeActiveVoiceSamples = 0;
             _wakePeakSpeechDB = -96.0f;
+            PAWakeSpeechGateReset(&_wakeSpeechGateState);
             BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = (now <= _awaitingReplyUntil) ? PAConvStateAwaitingUserReply : PAConvStateIdleWakeListening;
             _wakeUtteranceWasAwaitingReply = NO;
@@ -4806,7 +4891,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             NSUInteger preRoll = MIN(_wakeRingFilled, MIN((NSUInteger)(kWakePreRollSamples + count), (NSUInteger)(kWakeRingSamples - 1)));
             _wakeTriggerRingPos = (_wakeRingWritePos + kWakeRingSamples - preRoll) % kWakeRingSamples;
             _wakeSpeechSampleCount = preRoll;
-            _wakeActiveVoiceSamples = count;
+            PAWakeSpeechGateOnset(&_wakeSpeechGateState, metrics, (uint32_t)count);
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS, floor %.1f dBFS)", dbfs, _wakeNoiseFloorDB);
             [self setWakeListeningVisualState:YES levelDB:dbfs];
         } else {
@@ -4816,12 +4901,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     }
 
     _wakeSpeechSampleCount += count;
-    if (dbfs > _wakePeakSpeechDB) {
-        _wakePeakSpeechDB = dbfs;
-    }
-    if (dbfs >= holdDB) {
+    PAWakeSpeechGateStepResult gateStep = PAWakeSpeechGateStep(&_wakeSpeechGateState, metrics, holdDB, (uint32_t)count);
+    _wakePeakSpeechDB = _wakeSpeechGateState.peakDBFS;
+    if (gateStep.isEnergyActive) {
         _wakeLastVoiceTime = now;
-        _wakeActiveVoiceSamples += count;
     }
 
     NSTimeInterval silenceHangover = (_wakeSpeechSampleCount >= kWakeLongUtteranceSamples)
@@ -4830,16 +4913,24 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     BOOL silenceElapsed = ((now - _wakeLastVoiceTime) >= silenceHangover);
     BOOL reachedMax = (_wakeSpeechSampleCount >= kWakeMaxUtteranceSamples);
     if (silenceElapsed || reachedMax) {
-        NSUInteger activeVoiceSamples = _wakeActiveVoiceSamples;
+        const char *rejectReason = "unknown";
+        BOOL acceptUtterance = PAWakeSpeechGateShouldAccept(&_wakeSpeechGateState,
+                                                            (uint32_t)kWakeMinVoicedSamples,
+                                                            kWakeMinConsecutiveSpeechBuffers,
+                                                            &rejectReason);
+        NSUInteger activeVoiceSamples = (NSUInteger)_wakeSpeechGateState.activeVoiceSamples;
+        uint32_t maxStreak = _wakeSpeechGateState.maxConsecutiveSpeechBuffers;
+        float peakDBFS = _wakeSpeechGateState.peakDBFS;
         NSUInteger captureSamples = MIN(_wakeSpeechSampleCount, _wakeRingFilled);
         captureSamples = MIN(captureSamples, (NSUInteger)kWakeRingSamples);
         _wakeSpeechActive = NO;
         _wakeSpeechSampleCount = 0;
-        _wakeActiveVoiceSamples = 0;
         _wakePeakSpeechDB = -96.0f;
+        PAWakeSpeechGateReset(&_wakeSpeechGateState);
 
-        if (activeVoiceSamples < kWakeMinVoicedSamples) {
-            NSLog(@"[Wake] Dropped short transient (%lu voiced samples)", (unsigned long)activeVoiceSamples);
+        if (!acceptUtterance) {
+            NSLog(@"[Wake] Dropped transient (voiced=%lu maxStreak=%u peak=%.1f dBFS reason=%s)",
+                  (unsigned long)activeVoiceSamples, (unsigned)maxStreak, peakDBFS, rejectReason);
             BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
             _conversationState = (_wakeUtteranceWasAwaitingReply && now <= _awaitingReplyUntil)
                 ? PAConvStateAwaitingUserReply
@@ -4947,6 +5038,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
 - (void)onWakeResponseTimeout:(NSTimer *)timer {
     _wakeResponseTimer = nil;
     NSLog(@"[Wake] Response timeout; resetting listener");
+    PATurnResponseGateOnTimeout(&_turnResponseGate);
+    _edgeTtsSeq++;
     [self clearWakeInFlight];
     [self resetConversationToIdleNotifyEdge:YES];
     [self setWakeListeningVisualState:NO levelDB:-60.0f];
@@ -5010,6 +5103,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                           self->_edgeWakeCheckSupported &&
                           sendWakeGen == self->_wakeGen);
             if (valid && [targetClient sendJSON:payload]) {
+                PATurnResponseGateOnTurnStart(&self->_turnResponseGate, (uint32_t)targetGen, [turnId UTF8String]);
                 if (self->_wakeResponseTimer) {
                     [self->_wakeResponseTimer invalidate];
                     self->_wakeResponseTimer = nil;
@@ -5049,10 +5143,10 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeRingFilled = 0;
     _wakeTriggerRingPos = 0;
     _wakeSpeechSampleCount = 0;
-    _wakeActiveVoiceSamples = 0;
     _wakeSpeechActive = NO;
     _wakeNoiseFloorDB = -52.0f;
     _wakePeakSpeechDB = -96.0f;
+    PAWakeSpeechGateReset(&_wakeSpeechGateState);
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayAndRecord error:nil];
@@ -5121,7 +5215,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     _wakeListeningActive = NO;
     _wakeSpeechActive = NO;
     _wakeSpeechSampleCount = 0;
-    _wakeActiveVoiceSamples = 0;
+    _wakePeakSpeechDB = -96.0f;
+    PAWakeSpeechGateReset(&_wakeSpeechGateState);
     _wakeGen++;
     PAMicBlowStateResetGeneration(&_micBlowState, (uint32_t)_wakeGen);
 
@@ -5294,7 +5389,15 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
                 } else {
                     BOOL sent = NO;
                     if (targetGen == blockSelf->_edgeSessionGen && retainedClient == blockSelf->_edgeClient && retainedClient.isConnected) {
+                        NSString *visionTurnId = [NSString stringWithFormat:@"ios-%@-%lu-%lu",
+                                                  (blockSelf->_launchTurnPrefix ? blockSelf->_launchTurnPrefix : @"0"),
+                                                  (unsigned long)targetGen,
+                                                  (unsigned long)(++blockSelf->_turnCounter)];
+                        [(NSMutableDictionary *)finalPayload setObject:visionTurnId forKey:@"turn_id"];
                         sent = [retainedClient sendJSON:finalPayload];
+                        if (sent) {
+                            PATurnResponseGateOnTurnStart(&blockSelf->_turnResponseGate, (uint32_t)targetGen, [visionTurnId UTF8String]);
+                        }
                     }
                     if (!sent) {
                         [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Vision inspection send failed"];
@@ -5504,6 +5607,18 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     }
 
     if ([msgType isEqualToString:@"action"]) {
+        NSString *evTranscript = [json objectForKey:@"transcript"];
+        BOOL isEventAction = ([evTranscript isKindOfClass:[NSString class]] && [evTranscript hasPrefix:@"[event:"]);
+        NSString *respTurnId = [json objectForKey:@"turn_id"];
+        const char *gateRejectReason = "unknown";
+        if (!PATurnResponseGateShouldAccept(&_turnResponseGate,
+                                            (uint32_t)_edgeSessionGen,
+                                            isEventAction,
+                                            ([respTurnId isKindOfClass:[NSString class]] ? [respTurnId UTF8String] : NULL),
+                                            &gateRejectReason)) {
+            NSLog(@"[EdgeWS] Dropped stale action (reason=%s)", gateRejectReason);
+            return;
+        }
         [self clearWakeInFlight];
         [self updateCachedIdentityFromPayload:json];
         NSDictionary *action = [json objectForKey:@"action"];
@@ -5525,6 +5640,9 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         if (!expectReplyObj) expectReplyObj = [action objectForKey:@"expect_reply"];
         BOOL expectReply = ([expectReplyObj isKindOfClass:[NSNumber class]] && [expectReplyObj boolValue]);
         _pendingExpectReply = NO;
+        if (!expectReply && !isEventAction) {
+            PATurnResponseGateOnExplicitEnd(&_turnResponseGate);
+        }
         BOOL convLocked = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
         _conversationState = PAConvStateTarsSpeaking;
         if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
@@ -5536,7 +5654,6 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             }
         }
 
-        NSString *evTranscript = [json objectForKey:@"transcript"];
         BOOL isProactiveRoast = ([evTranscript isKindOfClass:[NSString class]] &&
                                  ([evTranscript isEqualToString:@"[event:spontaneous_roast]"] ||
                                   [evTranscript isEqualToString:@"[event:ignored_prompt]"]));
@@ -6575,6 +6692,19 @@ static void *SocketServerThread(void *arg) {
                         NSString *urlStr = [cmdDict objectForKey:@"url"];
                         NSString *edgeToken = [cmdDict objectForKey:@"edge_token"];
                         NSDictionary *edgePrefs = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.physicalagent.edge.plist"];
+#if PA_STAGING_BUILD
+                        NSString *defaultUrl = @PA_STAGING_EDGE_URL;
+                        urlStr = defaultUrl;
+                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
+                            edgeToken = [edgePrefs objectForKey:@"edge_token_staging"];
+                        }
+                        if (![edgeToken isKindOfClass:[NSString class]] || [edgeToken length] == 0) {
+                            NSLog(@"[EdgeWS] ERROR: Staging build missing edge_token_staging for edge_connect; refusing production fallback.");
+                            [response setObject:@"error" forKey:@"status"];
+                            [response setObject:@"missing_staging_edge_token" forKey:@"error"];
+                            urlStr = nil;
+                        }
+#else
                         NSString *defaultUrl = [edgePrefs objectForKey:@"edge_url"];
                         if (![defaultUrl isKindOfClass:[NSString class]] || [defaultUrl length] == 0) {
                             defaultUrl = @"wss://tars-physical-agent-edge.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary";
@@ -6591,13 +6721,16 @@ static void *SocketServerThread(void *arg) {
                                 edgeToken = nil;
                             }
                         }
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (g_viewController) {
-                                [g_viewController connectEdgeURL:urlStr token:([edgeToken isKindOfClass:[NSString class]] ? edgeToken : nil)];
-                            }
-                        });
-                        [response setObject:@"ok" forKey:@"status"];
-                        [response setObject:urlStr forKey:@"url"];
+#endif
+                        if (urlStr) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (g_viewController) {
+                                    [g_viewController connectEdgeURL:urlStr token:([edgeToken isKindOfClass:[NSString class]] ? edgeToken : nil)];
+                                }
+                            });
+                            [response setObject:@"ok" forKey:@"status"];
+                            [response setObject:urlStr forKey:@"url"];
+                        }
                     } else if ([command isEqualToString:@"edge_disconnect"]) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (g_viewController) [g_viewController disconnectEdge];
