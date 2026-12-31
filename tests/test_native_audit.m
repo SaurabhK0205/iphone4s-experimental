@@ -6,6 +6,7 @@
 #import "../PhysicalAgent/PAWakeBlowDetector.h"
 #import "../PhysicalAgent/PACommandValidator.h"
 #import "../PhysicalAgent/PAEdgeWebSocketClient.h"
+#import "../PhysicalAgent/PAHudLayoutPolicy.h"
 
 @interface PAEdgeWebSocketClient (AuditTesting)
 - (void)processReadBufferForGeneration:(NSUInteger)streamGen;
@@ -891,6 +892,80 @@ static void testAmbientIdleDimmingAndContracts(void) {
     }
 }
 
+static void testHudLayoutAndZenPolicy(void) {
+    // 1. Phase 3 Visible Hybrid HUD: Idle keeps top telemetry & bottom status visible; Zen hides ordinary HUD but keeps warnings
+    {
+        PAHudAlphaState activeIdle = PAComputeHudAlphas(0, false, false, false, false, false, false, false, false, false, false);
+        ASSERT_TRUE(activeIdle.statusBarAlpha >= 0.70f && activeIdle.thoughtCardAlpha >= 0.60f,
+                    "Phase 3 Active idle keeps top telemetry and bottom status visible");
+
+        PAHudAlphaState zenIdle = PAComputeHudAlphas(0, true, true, false, false, false, false, false, false, false, false);
+        ASSERT_TRUE(zenIdle.statusBarAlpha == 0.0f && zenIdle.thoughtCardAlpha == 0.0f,
+                    "Zen mode hides ordinary HUD elements in Active idle");
+
+        PAHudAlphaState zenBattery = PAComputeHudAlphas(0, true, false, false, false, false, false, false, false, true, false);
+        ASSERT_TRUE(zenBattery.statusBarAlpha > 0.7f && zenBattery.thoughtCardAlpha > 0.9f,
+                    "Critical battery warning remains visible in Zen mode");
+
+        PAHudAlphaState zenOffline = PAComputeHudAlphas(0, true, false, false, false, false, false, false, false, false, true);
+        ASSERT_TRUE(zenOffline.statusBarAlpha > 0.7f && zenOffline.thoughtCardAlpha > 0.9f,
+                    "Connection failure remains visible in Zen mode");
+
+        PAHudAlphaState ambientOffline = PAComputeHudAlphas(1, true, false, false, false, false, false, false, false, false, true);
+        ASSERT_TRUE(ambientOffline.statusBarAlpha > 0.5f && ambientOffline.thoughtCardAlpha > 0.6f,
+                    "Critical warning remains visible in AmbientIdle even when Zen mode is active");
+
+        PAHudAlphaState standby = PAComputeHudAlphas(2, false, true, false, false, false, false, false, false, true, true);
+        ASSERT_TRUE(standby.statusBarAlpha == 0.0f && standby.thoughtCardAlpha == 0.0f,
+                    "ObsidianStandby hides all HUD");
+    }
+
+    // 2. Wake-listening visual state surfaces prominent thought card (1.0f) during onset before wakeUtteranceInFlight
+    {
+        PAHudAlphaState wakeOnset = PAComputeHudAlphas(0, false, false, false, false, false, true, false, false, false, false);
+        ASSERT_TRUE(wakeOnset.thoughtCardAlpha == 1.0f,
+                    "Listening card becomes prominent during wake speech onset");
+    }
+
+    // 3. Awaiting-reply timeout returns HUD from prominent (1.0f) to restrained idle (0.65f)
+    {
+        PAHudAlphaState awaiting = PAComputeHudAlphas(0, false, false, false, false, false, false, true, false, false, false);
+        ASSERT_TRUE(awaiting.thoughtCardAlpha == 1.0f,
+                    "Awaiting reply keeps status prominent");
+
+        PAHudAlphaState timedOut = PAComputeHudAlphas(0, false, false, false, false, false, false, false, false, false, false);
+        ASSERT_TRUE(timedOut.thoughtCardAlpha < 0.70f && timedOut.statusBarAlpha >= 0.70f,
+                    "Awaiting-reply timeout resets HUD to restrained visible idle");
+    }
+
+    // 4. Circular eye geometry (equal width & height) & 64/76/88pt comparison on 320x480 and 480x320
+    {
+        PAStageLayoutMetrics p64 = PAComputeStageLayoutMetrics(320.0f, 480.0f, 64.0f, 64.0f, 28.0f);
+        PAStageLayoutMetrics p76 = PAComputeStageLayoutMetrics(320.0f, 480.0f, 76.0f, 76.0f, 34.0f);
+        PAStageLayoutMetrics p88 = PAComputeStageLayoutMetrics(320.0f, 480.0f, 88.0f, 88.0f, 38.0f);
+        PAStageLayoutMetrics l76 = PAComputeStageLayoutMetrics(480.0f, 320.0f, 76.0f, 76.0f, 34.0f);
+
+        ASSERT_TRUE(p76.eyeW == p76.eyeH && l76.eyeW == l76.eyeH,
+                    "Circular eyes enforce equal width and height in portrait and landscape");
+        ASSERT_TRUE(p76.topClearanceToHud > 100.0f && p76.eyeToWaveformGap >= 14.0f && p76.waveformToCardGap >= 14.0f,
+                    "Portrait 76x76 circular eyes have clean clearance to top telemetry, waveform, and bottom status");
+        ASSERT_TRUE(l76.topClearanceToHud >= 40.0f && l76.eyeToWaveformGap >= 12.0f && l76.waveformToCardGap >= 10.0f,
+                    "Landscape 76x76 circular eyes have zero overlap between telemetry, eyes, waveform, and status");
+        ASSERT_TRUE(l76.thoughtCardMaxH >= 70.0f,
+                    "Landscape status region retains >= 70pt max height without overlapping waveform");
+
+        printf("Circular Eye Layout Comparison:\n");
+        printf("  Portrait 64x64 (gap 28, totalW=%.1f): leftX=%.1f rightX=%.1f eyeY=%.1f..%.1f topGap=%.1f wave=%.1f..%.1f cardMaxTop=%.1f\n",
+               p64.totalW, p64.leftX, p64.rightX, p64.eyeTop, p64.eyeBottom, p64.topClearanceToHud, p64.waveformTop, p64.waveformBottom, p64.thoughtCardMaxTop);
+        printf("  Portrait 76x76 (gap 34, totalW=%.1f): leftX=%.1f rightX=%.1f eyeY=%.1f..%.1f topGap=%.1f wave=%.1f..%.1f cardMaxTop=%.1f\n",
+               p76.totalW, p76.leftX, p76.rightX, p76.eyeTop, p76.eyeBottom, p76.topClearanceToHud, p76.waveformTop, p76.waveformBottom, p76.thoughtCardMaxTop);
+        printf("  Portrait 88x88 (gap 38, totalW=%.1f): leftX=%.1f rightX=%.1f eyeY=%.1f..%.1f topGap=%.1f wave=%.1f..%.1f cardMaxTop=%.1f\n",
+               p88.totalW, p88.leftX, p88.rightX, p88.eyeTop, p88.eyeBottom, p88.topClearanceToHud, p88.waveformTop, p88.waveformBottom, p88.thoughtCardMaxTop);
+        printf("  Landscape 76x76 (gap 34, totalW=%.1f): leftX=%.1f rightX=%.1f eyeY=%.1f..%.1f topGap=%.1f wave=%.1f..%.1f cardMaxTop=%.1f cardMaxH=%.1f\n",
+               l76.totalW, l76.leftX, l76.rightX, l76.eyeTop, l76.eyeBottom, l76.topClearanceToHud, l76.waveformTop, l76.waveformBottom, l76.thoughtCardMaxTop, l76.thoughtCardMaxH);
+    }
+}
+
 int main(int argc, const char *argv[]) {
     (void)argc;
     (void)argv;
@@ -902,6 +977,7 @@ int main(int argc, const char *argv[]) {
     testStandbyWakePolicy();
     testTurnResponseGate();
     testAmbientIdleDimmingAndContracts();
+    testHudLayoutAndZenPolicy();
     [pool drain];
 
     printf("Native Audit Tests: %d passed, %d failed\n", g_passCount, g_failCount);
