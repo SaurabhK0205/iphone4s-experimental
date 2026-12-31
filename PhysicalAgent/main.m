@@ -5854,30 +5854,31 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         NSLog(@"[EdgeWS] Turn error: %@", json);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
         NSString *errDesc = [errCode isKindOfClass:[NSString class]] ? errCode : @"unknown";
-        [self setStatusTitle:@"Turn failed" subtitle:errDesc];
+        [self setStatusTitle:@"TURN FAILED" subtitle:errDesc];
         [self setExpression:@"error"];
         _hudTransientThoughtActive = YES;
         [self updateHudVisibilityAnimated:YES];
         NSUInteger tGen = ++_hudTransientGen;
-        __unsafe_unretained DeskCompanionViewController *weakSelf = self;
+        DeskCompanionViewController *strongSelf = [self retain];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (weakSelf && weakSelf->_hudTransientGen == tGen) {
-                weakSelf->_hudTransientThoughtActive = NO;
-                if (!weakSelf->_hasConnectionError && !weakSelf->_hasCriticalBatteryWarning) {
-                    if ([weakSelf->_statusTitleLabel.text isEqualToString:@"TURN FAILED"]) {
-                        if ([weakSelf currentConvState] == PAConvStateAwaitingUserReply) {
-                            [weakSelf setStatusTitle:@"Awaiting reply" subtitle:@"Listening for follow-up"];
+            if (strongSelf->_hudTransientGen == tGen) {
+                strongSelf->_hudTransientThoughtActive = NO;
+                if (!strongSelf->_hasConnectionError && !strongSelf->_hasCriticalBatteryWarning) {
+                    if ([strongSelf->_statusTitleLabel.text isEqualToString:@"TURN FAILED"]) {
+                        if ([strongSelf currentConvState] == PAConvStateAwaitingUserReply) {
+                            [strongSelf setStatusTitle:@"AWAITING REPLY" subtitle:@"Listening for follow-up"];
                         } else {
-                            [weakSelf setStatusTitle:@"STANDBY" subtitle:@""];
+                            [strongSelf setStatusTitle:@"STANDBY" subtitle:@""];
                         }
                     }
-                    if (weakSelf->_powerState == MonolithPowerStateActive &&
-                        [weakSelf->_currentExpression isEqualToString:@"error"]) {
-                        [weakSelf setExpression:@"neutral"];
+                    if (strongSelf->_powerState == MonolithPowerStateActive &&
+                        [strongSelf->_currentExpression isEqualToString:@"error"]) {
+                        [strongSelf setExpression:@"neutral"];
                     }
                 }
-                [weakSelf updateHudVisibilityAnimated:YES];
+                [strongSelf updateHudVisibilityAnimated:YES];
             }
+            [strongSelf release];
         });
         [self scheduleWakeListenerRestart:0.8];
         return;
