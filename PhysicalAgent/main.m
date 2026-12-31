@@ -4359,7 +4359,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         _pendingProactiveResponse = NO;
         _ignoreStreak++;
         if (_ignoreStreak % 2 == 0) {
-            [self emitEdgeEvent:@"ignored_prompt" requestQuip:NO];
+            [self emitEdgeEvent:@"ignored_prompt" requestQuip:YES];
         }
     }
 
@@ -4369,7 +4369,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     if (_edgeClient && _edgeClient.isConnected &&
         [self currentConvState] == PAConvStateIdleWakeListening &&
         !_isSpeaking && !_wakeSpeechActive && !_wakeUtteranceInFlight && !_isRecording &&
-        (now - _lastActivityTime) >= 120.0 && (now - _lastSpontaneousRoastTime) >= 7200.0 &&
+        (now - _lastActivityTime) >= 120.0 && (now - _lastSpontaneousRoastTime) >= 5400.0 &&
         (now - _lastEdgeQuipTime) >= 1800.0) {
         _lastSpontaneousRoastTime = now;
         [self emitEdgeEvent:@"spontaneous_roast" requestQuip:YES];

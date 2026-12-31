@@ -614,10 +614,10 @@ test("normalizeTarsAction blocks LLM set_preference from altering voice_speaker"
 });
 
 test("DEFAULT_PERSONALITY and buildSystemPrompt enforce balanced serious-first rules", () => {
-  assert.equal(edge.DEFAULT_PERSONALITY.humor_percent, 50);
+  assert.equal(edge.DEFAULT_PERSONALITY.humor_percent, 72);
   assert.equal(edge.DEFAULT_PERSONALITY.honesty_percent, 95);
-  assert.equal(edge.DEFAULT_PERSONALITY.sarcasm_percent, 35);
-  assert.equal(edge.DEFAULT_PERSONALITY.patience_percent, 85);
+  assert.equal(edge.DEFAULT_PERSONALITY.sarcasm_percent, 70);
+  assert.equal(edge.DEFAULT_PERSONALITY.patience_percent, 75);
   const prompt = edge.buildSystemPrompt(edge.DEFAULT_PERSONALITY, {});
   assert.ok(prompt.includes("Genuine Answers Priority"));
   assert.ok(prompt.includes("NEVER recite battery percentage"));
