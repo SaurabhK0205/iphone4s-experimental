@@ -6,6 +6,7 @@
 #import "PAEdgeWebSocketClient.h"
 #import "PAWakeBlowDetector.h"
 #import "PACommandValidator.h"
+#import "PAHudLayoutPolicy.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -23,7 +24,7 @@
 #endif
 
 #ifndef PA_STAGING_EDGE_URL
-#define PA_STAGING_EDGE_URL "wss://tars-physical-agent-edge-staging.saurabhkumar22-comp.workers.dev/ws?session=iphone4s-primary"
+#define PA_STAGING_EDGE_URL "wss://tars-physical-agent-edge-staging.er-reeler.workers.dev/ws?session=iphone4s-primary"
 #endif
 
 // ========================================================
@@ -226,7 +227,7 @@ static NSArray *ProceduralEyeConfigToArray(ProceduralEyeConfig c) {
     if (self) {
         self.backgroundColor = [UIColor clearColor];
         self.userInteractionEnabled = NO;
-        _scanlineOpacity = 0.20f; // Authentic retro CRT TV raster scanline depth
+        _scanlineOpacity = 0.10f; // Subtle CRT raster texture without washing out contrast
     }
     return self;
 }
@@ -434,40 +435,12 @@ static BOOL ApplyEyelidEOClip(CGContextRef ctx, CGFloat W, CGFloat H, CGFloat li
     CGFloat H = self.bounds.size.height;
     if (W <= 0.0f || H <= 0.0f) return;
 
-    // 1. Base Squircle Corner Radii (Authentic PyCozmo Proportions)
-    CGFloat cornerBase = W * 0.38f;
-    CGFloat cTL, cTR, cBR, cBL;
-    if (_isLeftEye) {
-        cTL = _config.upperOuterRadiusX;
-        cTR = _config.upperInnerRadiusX;
-        cBR = _config.lowerInnerRadiusX;
-        cBL = _config.lowerOuterRadiusX;
-    } else {
-        cTL = _config.upperInnerRadiusX;
-        cTR = _config.upperOuterRadiusX;
-        cBR = _config.lowerOuterRadiusX;
-        cBL = _config.lowerInnerRadiusX;
-    }
+    // 1. True Circular Eye Silhouette (Equal width & height, smooth 2x Retina antialiasing)
+    CGFloat diameter = fminf(W, H);
+    CGRect circleRect = CGRectMake((W - diameter) * 0.5f, (H - diameter) * 0.5f, diameter, diameter);
+    UIBezierPath *eyePath = [UIBezierPath bezierPathWithOvalInRect:circleRect];
 
-    CGFloat maxCorner = fminf(W * 0.5f, H * 0.5f);
-    CGFloat rTL = ClampF(cTL * cornerBase, 4.0f, maxCorner);
-    CGFloat rTR = ClampF(cTR * cornerBase, 4.0f, maxCorner);
-    CGFloat rBR = ClampF(cBR * cornerBase, 4.0f, maxCorner);
-    CGFloat rBL = ClampF(cBL * cornerBase, 4.0f, maxCorner);
-
-    UIBezierPath *eyePath = [UIBezierPath bezierPath];
-    [eyePath moveToPoint:CGPointMake(rTL, 0.0f)];
-    [eyePath addLineToPoint:CGPointMake(W - rTR, 0.0f)];
-    [eyePath addArcWithCenter:CGPointMake(W - rTR, rTR) radius:rTR startAngle:(CGFloat)(1.5 * M_PI) endAngle:0.0f clockwise:YES];
-    [eyePath addLineToPoint:CGPointMake(W, H - rBR)];
-    [eyePath addArcWithCenter:CGPointMake(W - rBR, H - rBR) radius:rBR startAngle:0.0f endAngle:(CGFloat)(0.5 * M_PI) clockwise:YES];
-    [eyePath addLineToPoint:CGPointMake(rBL, H)];
-    [eyePath addArcWithCenter:CGPointMake(rBL, H - rBL) radius:rBL startAngle:(CGFloat)(0.5 * M_PI) endAngle:(CGFloat)M_PI clockwise:YES];
-    [eyePath addLineToPoint:CGPointMake(0.0f, rTL)];
-    [eyePath addArcWithCenter:CGPointMake(rTL, rTL) radius:rTL startAngle:(CGFloat)M_PI endAngle:(CGFloat)(1.5 * M_PI) clockwise:YES];
-    [eyePath closePath];
-
-    // Clip to the base squircle eye shape; outer SaveGState restores all clips and CTM at end of drawRect
+    // Clip to the circular eye shape; outer SaveGState restores all clips and CTM at end of drawRect
     CGContextSaveGState(ctx);
     [eyePath addClip];
 
@@ -519,27 +492,27 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
     ProceduralEyeConfig left = ProceduralEyeConfigDefault();
     ProceduralEyeConfig right = ProceduralEyeConfigDefault();
 
-    // Semantic Accents (Electric Cyber Palette)
-    UIColor *cyanTop = [UIColor colorWithRed:0.02 green:0.88 blue:1.0 alpha:1.0];
-    UIColor *cyanBottom = [UIColor colorWithRed:0.0 green:0.65 blue:0.92 alpha:1.0];
+    // Restrained Instrument Palette (Phase 3)
+    UIColor *cyanTop = [UIColor colorWithRed:0.439 green:0.867 blue:0.949 alpha:1.0];    // #70DDF2
+    UIColor *cyanBottom = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
 
-    UIColor *emeraldTop = [UIColor colorWithRed:0.10 green:0.95 blue:0.65 alpha:1.0];
-    UIColor *emeraldBottom = [UIColor colorWithRed:0.02 green:0.75 blue:0.45 alpha:1.0];
+    UIColor *emeraldTop = [UIColor colorWithRed:0.439 green:0.812 blue:0.655 alpha:1.0]; // #70CFA7
+    UIColor *emeraldBottom = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
 
-    UIColor *amberTop = [UIColor colorWithRed:0.98 green:0.75 blue:0.18 alpha:1.0];
-    UIColor *amberBottom = [UIColor colorWithRed:0.85 green:0.52 blue:0.02 alpha:1.0];
+    UIColor *amberTop = [UIColor colorWithRed:0.914 green:0.722 blue:0.373 alpha:1.0];   // #E9B85F
+    UIColor *amberBottom = [UIColor colorWithRed:0.710 green:0.518 blue:0.196 alpha:1.0];
 
-    UIColor *crimsonAmberTop = [UIColor colorWithRed:0.98 green:0.48 blue:0.12 alpha:1.0];
-    UIColor *crimsonAmberBottom = [UIColor colorWithRed:0.80 green:0.28 blue:0.05 alpha:1.0];
+    UIColor *crimsonAmberTop = [UIColor colorWithRed:0.914 green:0.580 blue:0.373 alpha:1.0];
+    UIColor *crimsonAmberBottom = [UIColor colorWithRed:0.680 green:0.360 blue:0.200 alpha:1.0];
 
-    UIColor *crimsonTop = [UIColor colorWithRed:0.98 green:0.25 blue:0.25 alpha:1.0];
-    UIColor *crimsonBottom = [UIColor colorWithRed:0.75 green:0.08 blue:0.08 alpha:1.0];
+    UIColor *crimsonTop = [UIColor colorWithRed:0.890 green:0.416 blue:0.447 alpha:1.0]; // #E36A72
+    UIColor *crimsonBottom = [UIColor colorWithRed:0.659 green:0.231 blue:0.263 alpha:1.0];
 
-    UIColor *amethystTop = [UIColor colorWithRed:0.75 green:0.45 blue:0.98 alpha:1.0];
-    UIColor *amethystBottom = [UIColor colorWithRed:0.48 green:0.18 blue:0.85 alpha:1.0];
+    UIColor *amethystTop = [UIColor colorWithRed:0.624 green:0.561 blue:0.937 alpha:1.0];
+    UIColor *amethystBottom = [UIColor colorWithRed:0.408 green:0.345 blue:0.722 alpha:1.0];
 
-    UIColor *slateBlueTop = [UIColor colorWithRed:0.22 green:0.42 blue:0.58 alpha:0.85];
-    UIColor *slateBlueBottom = [UIColor colorWithRed:0.08 green:0.18 blue:0.28 alpha:0.85];
+    UIColor *slateBlueTop = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:0.90]; // #687B89
+    UIColor *slateBlueBottom = [UIColor colorWithRed:0.243 green:0.302 blue:0.345 alpha:0.90];
 
     UIColor *topColor = cyanTop;
     UIColor *bottomColor = cyanBottom;
@@ -559,6 +532,22 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
         right.lowerLidY = 0.40f;
         right.lowerLidBend = 0.42f;
         right.hotSpotCenterY = -0.15f;
+
+        topColor = emeraldTop;
+        bottomColor = emeraldBottom;
+    } else if ([n isEqualToString:@"amused"]) {
+        // Restrained asymmetric squint preserving circular outer silhouette
+        left.scaleX = 1.0f;
+        left.scaleY = 1.0f;
+        left.lowerLidY = 0.26f;
+        left.lowerLidBend = 0.22f;
+        left.hotSpotCenterY = -0.08f;
+
+        right.scaleX = 1.0f;
+        right.scaleY = 1.0f;
+        right.lowerLidY = 0.32f;
+        right.lowerLidBend = 0.26f;
+        right.hotSpotCenterY = -0.10f;
 
         topColor = emeraldTop;
         bottomColor = emeraldBottom;
@@ -679,17 +668,19 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
 
         topColor = amberTop;
         bottomColor = amberBottom;
-    } else if ([n isEqualToString:@"skeptic"] || [n isEqualToString:@"skepticism"]) {
-        // Asymmetric: left open, right squinted lowered brow, curious amber
+    } else if ([n isEqualToString:@"skeptic"] || [n isEqualToString:@"skepticism"] || [n isEqualToString:@"skeptical"]) {
+        // Asymmetric eyelid geometry preserving circular outer arc
+        left.scaleX = 1.0f;
         left.scaleY = 1.0f;
         left.upperLidY = 0.0f;
-        left.hotSpotCenterX = 0.15f;
+        left.hotSpotCenterX = 0.14f;
 
-        right.scaleY = 0.85f;
+        right.scaleX = 1.0f;
+        right.scaleY = 1.0f;
         right.upperLidY = 0.42f;
-        right.upperLidAngle = -12.0f;
-        right.lowerLidY = 0.18f;
-        right.hotSpotCenterX = 0.15f;
+        right.upperLidAngle = -10.0f;
+        right.lowerLidY = 0.16f;
+        right.hotSpotCenterX = 0.14f;
 
         topColor = amberTop;
         bottomColor = amberBottom;
@@ -713,16 +704,18 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
         right.upperLidY = 0.55f;
         right.scaleY = 0.85f;
     } else if ([n isEqualToString:@"sleepy"] || [n isEqualToString:@"sleepy_eyes"] || [n isEqualToString:@"sleep"]) {
-        // Tired drooped eyelids with outward slant, twilight slate blue
-        left.upperLidY = 0.65f;
-        left.upperLidAngle = -8.0f;
-        left.lowerLidY = 0.15f;
-        left.scaleY = 0.80f;
+        // Gradual eyelid closure preserving circular outer arc
+        left.upperLidY = 0.68f;
+        left.upperLidAngle = -6.0f;
+        left.lowerLidY = 0.16f;
+        left.scaleX = 1.0f;
+        left.scaleY = 1.0f;
 
-        right.upperLidY = 0.65f;
-        right.upperLidAngle = -8.0f;
-        right.lowerLidY = 0.15f;
-        right.scaleY = 0.80f;
+        right.upperLidY = 0.68f;
+        right.upperLidAngle = -6.0f;
+        right.lowerLidY = 0.16f;
+        right.scaleX = 1.0f;
+        right.scaleY = 1.0f;
 
         topColor = slateBlueTop;
         bottomColor = slateBlueBottom;
@@ -849,19 +842,19 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
         topColor = cyanTop;
         bottomColor = cyanBottom;
     } else if ([n isEqualToString:@"thinking"]) {
-        left.scaleX = 0.92f;
-        left.scaleY = 0.92f;
-        left.upperLidY = 0.22f;
-        left.angle = 4.0f;
-        left.hotSpotCenterX = 0.35f;
-        left.hotSpotCenterY = -0.55f;
+        left.scaleX = 0.96f;
+        left.scaleY = 0.96f;
+        left.upperLidY = 0.24f;
+        left.lowerLidY = 0.08f;
+        left.hotSpotCenterX = 0.32f;
+        left.hotSpotCenterY = -0.45f;
 
-        right.scaleX = 0.95f;
-        right.scaleY = 0.95f;
-        right.upperLidY = 0.12f;
-        right.angle = 4.0f;
-        right.hotSpotCenterX = 0.35f;
-        right.hotSpotCenterY = -0.55f;
+        right.scaleX = 0.96f;
+        right.scaleY = 0.96f;
+        right.upperLidY = 0.14f;
+        right.lowerLidY = 0.08f;
+        right.hotSpotCenterX = 0.32f;
+        right.hotSpotCenterY = -0.45f;
 
         topColor = amethystTop;
         bottomColor = amethystBottom;
@@ -877,6 +870,48 @@ static void GetEmotionPreset(NSString *name, ProceduralEyeConfig *outLeft, Proce
         right.upperLidY = 0.18f;
         right.upperLidAngle = 12.0f;
         right.glowSize = 0.85f;
+
+        topColor = crimsonTop;
+        bottomColor = crimsonBottom;
+    } else if ([n isEqualToString:@"listening"]) {
+        // Uniformly expanded attentive circle
+        left.scaleX = 1.04f;
+        left.scaleY = 1.04f;
+        left.hotSpotCenterY = -0.08f;
+
+        right.scaleX = 1.04f;
+        right.scaleY = 1.04f;
+        right.hotSpotCenterY = -0.08f;
+
+        topColor = cyanTop;
+        bottomColor = cyanBottom;
+    } else if ([n isEqualToString:@"awaiting_reply"]) {
+        // Relaxed, engaged circular aperture
+        left.scaleX = 1.0f;
+        left.scaleY = 1.0f;
+        left.lowerLidY = 0.08f;
+        left.hotSpotCenterY = -0.05f;
+
+        right.scaleX = 1.0f;
+        right.scaleY = 1.0f;
+        right.lowerLidY = 0.08f;
+        right.hotSpotCenterY = -0.05f;
+
+        topColor = emeraldTop;
+        bottomColor = emeraldBottom;
+    } else if ([n isEqualToString:@"error"]) {
+        // Serious circular-aperture error geometry independent of color
+        left.scaleX = 0.96f;
+        left.scaleY = 0.96f;
+        left.upperLidY = 0.36f;
+        left.upperLidAngle = 14.0f;
+        left.lowerLidY = 0.16f;
+
+        right.scaleX = 0.96f;
+        right.scaleY = 0.96f;
+        right.upperLidY = 0.36f;
+        right.upperLidAngle = 14.0f;
+        right.lowerLidY = 0.16f;
 
         topColor = crimsonTop;
         bottomColor = crimsonBottom;
@@ -1157,9 +1192,18 @@ typedef enum {
     NSTimer *_pruneTimer;
     NSTimer *_reactionTimer;
     NSUInteger _saccadeGeneration;
+    NSUInteger _hudTransientGen;
     BOOL _isBlinking;
     BOOL _isPanning;
     BOOL _zenMode;
+    BOOL _hudTelemetryVisible;
+    BOOL _hudTransientThoughtActive;
+    BOOL _isWakeHearing;
+    BOOL _hasCriticalBatteryWarning;
+    BOOL _hasConnectionError;
+    volatile int32_t _wakeWaveDispatchPending;
+    volatile int32_t _pendingWakeDBFSBits;
+    float _speakingWavePhase;
     BOOL _reducedMotion;
     BOOL _observersAdded;
     NSString *_currentExpression;
@@ -1393,57 +1437,55 @@ typedef enum {
     CGFloat screenH = 480.0;
 
     // ========================================================
-    // 1. TOP STATUS BAR PILL (Frosted Hairline Card - Hidden in Zen)
+    // 1. TOP INSTRUMENT TELEMETRY STRIP (Borderless, Visible at Idle)
     // ========================================================
-    _statusBarPill = [[UIView alloc] initWithFrame:CGRectMake(16, 14, screenW - 32, 28)];
-    _statusBarPill.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.09 alpha:0.88];
-    _statusBarPill.layer.cornerRadius = 14.0;
-    _statusBarPill.layer.borderWidth = 1.0;
-    _statusBarPill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
-    _statusBarPill.alpha = 0.0;
+    _statusBarPill = [[UIView alloc] initWithFrame:CGRectMake(16, 14, screenW - 32, 24)];
+    _statusBarPill.backgroundColor = [UIColor clearColor];
+    _statusBarPill.layer.cornerRadius = 0.0;
+    _statusBarPill.layer.borderWidth = 0.0;
+    _statusBarPill.alpha = 0.72;
     [self.view addSubview:_statusBarPill];
 
-    // Left Connection Badge
-    _connectionLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 85, 28)];
-    _connectionLabel.backgroundColor = [UIColor clearColor];
-    _connectionLabel.textColor = [UIColor colorWithRed:0.22 green:0.75 blue:0.98 alpha:1.0]; // Cyber Cyan
-    _connectionLabel.font = [UIFont fontWithName:@"Courier-Bold" size:10.0];
-    _connectionLabel.text = @"* USB 30-PIN";
-    [_statusBarPill addSubview:_connectionLabel];
-
-    // Center Clock
-    _clockLabel = [[UILabel alloc] initWithFrame:CGRectMake(95, 0, screenW - 32 - 170, 28)];
+    // Left Clock (HH:mm)
+    _clockLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 76, 24)];
     _clockLabel.backgroundColor = [UIColor clearColor];
-    _clockLabel.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
-    _clockLabel.font = [UIFont fontWithName:@"Courier" size:12.0];
-    _clockLabel.textAlignment = NSTextAlignmentCenter;
+    _clockLabel.textColor = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
+    _clockLabel.font = [UIFont fontWithName:@"Courier" size:11.0];
+    _clockLabel.textAlignment = NSTextAlignmentLeft;
     [_statusBarPill addSubview:_clockLabel];
 
+    // Center Connection State
+    _connectionLabel = [[UILabel alloc] initWithFrame:CGRectMake(76, 0, screenW - 32 - 152, 24)];
+    _connectionLabel.backgroundColor = [UIColor clearColor];
+    _connectionLabel.textColor = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
+    _connectionLabel.font = [UIFont fontWithName:@"Courier-Bold" size:10.5];
+    _connectionLabel.textAlignment = NSTextAlignmentCenter;
+    _connectionLabel.text = @"ONLINE";
+    [_statusBarPill addSubview:_connectionLabel];
+
     // Right Battery
-    _batteryLabel = [[UILabel alloc] initWithFrame:CGRectMake(screenW - 32 - 75, 0, 63, 28)];
+    _batteryLabel = [[UILabel alloc] initWithFrame:CGRectMake(screenW - 32 - 76, 0, 76, 24)];
     _batteryLabel.backgroundColor = [UIColor clearColor];
-    _batteryLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
-    _batteryLabel.font = [UIFont fontWithName:@"Courier" size:10.0];
+    _batteryLabel.textColor = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
+    _batteryLabel.font = [UIFont fontWithName:@"Courier" size:11.0];
     _batteryLabel.textAlignment = NSTextAlignmentRight;
-    _batteryLabel.text = @"95%";
+    _batteryLabel.text = @"100%";
     [_statusBarPill addSubview:_batteryLabel];
 
     // ========================================================
-    // 2. CENTRAL ENTITY: LIVING COZMO & VECTOR RETRO EYES
+    // 2. CENTRAL ENTITY: PERFECT CIRCULAR ROBOTIC EYES
     // ========================================================
     _eyeContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, screenW, screenH)];
     _eyeContainer.backgroundColor = [UIColor clearColor];
     [self.view addSubview:_eyeContainer];
 
-    // Authentic Cozmo squircle proportions (0.70 vertical aspect ratio)
-    CGFloat eyeW = 84.0;
-    CGFloat eyeH = 120.0;
-    CGFloat eyeSpacing = 36.0;
-    CGFloat eyeY = 190.0; // Optical center on 320x480 Retina stage
-
-    CGFloat totalW = eyeW * 2.0 + eyeSpacing;
-    CGRect leftFrame = CGRectMake((screenW - totalW) / 2.0, eyeY, eyeW, eyeH);
-    CGRect rightFrame = CGRectMake(leftFrame.origin.x + eyeW + eyeSpacing, eyeY, eyeW, eyeH);
+    CGFloat eyeW = 76.0f;
+    CGFloat eyeH = 76.0f;
+    CGFloat eyeSpacing = 34.0f;
+    PAStageLayoutMetrics initMetrics = PAComputeStageLayoutMetrics(screenW, screenH, eyeW, eyeH, eyeSpacing);
+    CGFloat eyeY = initMetrics.eyeTop;
+    CGRect leftFrame = CGRectMake(initMetrics.leftX, eyeY, eyeW, eyeH);
+    CGRect rightFrame = CGRectMake(initMetrics.rightX, eyeY, eyeW, eyeH);
 
     _defaultEyeFrameLeft = leftFrame;
     _defaultEyeFrameRight = rightFrame;
@@ -1466,7 +1508,7 @@ typedef enum {
     [self setupProceduralEngine];
 
     _reducedMotion = [[NSUserDefaults standardUserDefaults] boolForKey:@"PhysicalAgentReducedMotion"];
-    _zenMode = YES; // Default to pure face mode: 100% black canvas with glowing eyes
+    _zenMode = NO; // Hybrid Instrument: contextual HUD visible on activity, fades out at rest
 
     // ========================================================
     // 3. SUB-PERCEPTUAL BREATHING CYCLE (PowerVR SGX GPU)
@@ -1487,66 +1529,53 @@ typedef enum {
     CGFloat barGap = 12.0;
     for (int i = 0; i < 5; i++) {
         CGFloat bx = i * (barW + barGap) + 8.0;
-        _waveBars[i] = [[UIView alloc] initWithFrame:CGRectMake(bx, waveH/2.0 - 2, barW, 4)];
+        _waveBars[i] = [[UIView alloc] initWithFrame:CGRectMake(bx, 0.0, barW, waveH)];
         _waveBars[i].backgroundColor = [UIColor colorWithRed:0.22 green:0.75 blue:0.98 alpha:1.0];
         _waveBars[i].layer.cornerRadius = 2.0;
+        _waveBars[i].layer.transform = CATransform3DMakeScale(1.0f, 0.20f, 1.0f);
         [_waveformContainer addSubview:_waveBars[i]];
     }
 
     // ========================================================
-    // 5. BOTTOM THOUGHT CARD (Refined Hairline Linear Card - Hidden in Zen)
+    // 5. BOTTOM COMPACT STATUS REGION (Borderless Instrument Label)
     // ========================================================
     CGFloat cardW = screenW - 32.0;
-    CGFloat cardH = 52.0;
-    _thoughtCard = [[UIView alloc] initWithFrame:CGRectMake(16, screenH - cardH - 18, cardW, cardH)];
-    _thoughtCard.backgroundColor = [UIColor colorWithRed:0.04 green:0.055 blue:0.08 alpha:0.92];
-    _thoughtCard.layer.cornerRadius = 14.0;
-    _thoughtCard.layer.borderWidth = 1.0;
-    _thoughtCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.07].CGColor;
-    _thoughtCard.alpha = 0.0;
+    CGFloat cardH = 44.0;
+    _thoughtCard = [[UIView alloc] initWithFrame:CGRectMake(16, screenH - cardH - 16, cardW, cardH)];
+    _thoughtCard.backgroundColor = [UIColor clearColor];
+    _thoughtCard.layer.cornerRadius = 0.0;
+    _thoughtCard.layer.borderWidth = 0.0;
+    _thoughtCard.alpha = 0.65;
     [self.view addSubview:_thoughtCard];
 
-    // Glowing Status Dot
-    _statusDot = [[UIView alloc] initWithFrame:CGRectMake(14, 15, 7, 7)];
-    _statusDot.backgroundColor = [UIColor colorWithRed:0.20 green:0.92 blue:0.55 alpha:1.0]; // Emerald
-    _statusDot.layer.cornerRadius = 3.5;
-    _statusDot.layer.shadowColor = [UIColor colorWithRed:0.20 green:0.92 blue:0.55 alpha:1.0].CGColor;
-    _statusDot.layer.shadowOffset = CGSizeZero;
-    _statusDot.layer.shadowRadius = 5.0;
-    _statusDot.layer.shadowOpacity = 0.9;
+    _statusDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 6, 6)];
+    _statusDot.alpha = 0.0;
     [_thoughtCard addSubview:_statusDot];
 
-    // Status Title (Monospace Bold)
-    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 9, cardW - 148, 18)];
+    _statusTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 2, cardW, 18)];
     _statusTitleLabel.backgroundColor = [UIColor clearColor];
-    _statusTitleLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
-    _statusTitleLabel.font = [UIFont fontWithName:@"Courier-Bold" size:10.5];
+    _statusTitleLabel.textColor = [UIColor colorWithRed:0.439 green:0.867 blue:0.949 alpha:1.0]; // #70DDF2
+    _statusTitleLabel.font = [UIFont fontWithName:@"Courier-Bold" size:11.5];
+    _statusTitleLabel.textAlignment = NSTextAlignmentCenter;
     _statusTitleLabel.adjustsFontSizeToFitWidth = YES;
-    _statusTitleLabel.minimumScaleFactor = 0.78;
+    _statusTitleLabel.minimumScaleFactor = 0.80;
     _statusTitleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
+    _statusTitleLabel.text = @"STANDBY";
     [_thoughtCard addSubview:_statusTitleLabel];
 
-    // Glanceable Mood & Voice Accent Badge
-    _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 116, 10, 104, 16)];
+    _hudMetaLabel = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 80, 2, 80, 16)];
     _hudMetaLabel.backgroundColor = [UIColor clearColor];
-    _hudMetaLabel.textColor = [UIColor colorWithRed:56.0/255.0 green:189.0/255.0 blue:248.0/255.0 alpha:1.0];
-    _hudMetaLabel.font = [UIFont fontWithName:@"Courier-Bold" size:9.5];
-    _hudMetaLabel.textAlignment = NSTextAlignmentRight;
-    _hudMetaLabel.adjustsFontSizeToFitWidth = YES;
-    _hudMetaLabel.minimumScaleFactor = 0.75;
-    _hudMetaLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    _hudMetaLabel.text = @"H75 | DRACO";
+    _hudMetaLabel.alpha = 0.0; // Hidden in minimal instrument HUD
     [_thoughtCard addSubview:_hudMetaLabel];
 
-    // Status Subtitle (Clean Sans, multi-line wrapped)
-    _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(30, 27, cardW - 44, 16)];
+    _statusSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(8, 22, cardW - 16, 18)];
     _statusSubtitleLabel.backgroundColor = [UIColor clearColor];
-    _statusSubtitleLabel.textColor = [UIColor colorWithWhite:0.52 alpha:1.0];
-    _statusSubtitleLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:10.5];
-    _statusSubtitleLabel.numberOfLines = 0;
-    _statusSubtitleLabel.lineBreakMode = NSLineBreakByWordWrapping;
-    _statusSubtitleLabel.text = @"Awaiting multimodal input";
+    _statusSubtitleLabel.textColor = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
+    _statusSubtitleLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:11.0];
+    _statusSubtitleLabel.textAlignment = NSTextAlignmentCenter;
+    _statusSubtitleLabel.numberOfLines = 2;
+    _statusSubtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _statusSubtitleLabel.text = @"";
     [_thoughtCard addSubview:_statusSubtitleLabel];
 
     UILongPressGestureRecognizer *hudVoiceCycle = [[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleHudVoiceLongPress:)] autorelease];
@@ -1611,6 +1640,8 @@ typedef enum {
     if (_waveTimer) { [_waveTimer invalidate]; _waveTimer = nil; }
 
     [self updateClock];
+    _hudTelemetryVisible = YES;
+    [self updateHudVisibilityAnimated:NO];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(updateClock) userInfo:nil repeats:YES];
     _blinkTimer = [NSTimer scheduledTimerWithTimeInterval:3.8 target:self selector:@selector(triggerRandomBlink) userInfo:nil repeats:YES];
     _saccadeTimer = [NSTimer scheduledTimerWithTimeInterval:5.5 target:self selector:@selector(triggerMicroSaccade) userInfo:nil repeats:YES];
@@ -2011,15 +2042,16 @@ typedef enum {
     _scanlineOverlay.bounds = fullRect;
     _scanlineOverlay.center = CGPointMake(stageW * 0.5f, stageH * 0.5f);
 
-    CGFloat eyeW = isLandscape ? 96.0f : 84.0f;
-    CGFloat eyeH = isLandscape ? 136.0f : 120.0f;
-    CGFloat eyeSpacing = isLandscape ? 44.0f : 36.0f;
-    CGFloat totalW = eyeW * 2.0f + eyeSpacing;
-    CGFloat eyeY = (stageH - eyeH) * 0.5f;
+    CGFloat eyeW = 76.0f;
+    CGFloat eyeH = 76.0f;
+    CGFloat eyeSpacing = 34.0f;
+    PAStageLayoutMetrics lm = PAComputeStageLayoutMetrics(stageW, stageH, eyeW, eyeH, eyeSpacing);
+    CGFloat totalW = lm.totalW;
+    CGFloat eyeY = lm.eyeTop;
 
-    CGFloat leftCenterX = (stageW - totalW) * 0.5f + eyeW * 0.5f;
-    CGFloat rightCenterX = leftCenterX + eyeW + eyeSpacing;
-    CGFloat centerY = stageH * 0.5f;
+    CGFloat leftCenterX = lm.leftX + eyeW * 0.5f;
+    CGFloat rightCenterX = lm.rightX + eyeW * 0.5f;
+    CGFloat centerY = lm.eyeCenterY;
 
     // Reset layer affine transforms to identity before recalculating geometry and centers
     _leftEye.layer.affineTransform = CGAffineTransformIdentity;
@@ -2046,13 +2078,14 @@ typedef enum {
     CGFloat cardW = stageW - 32.0f;
     [self layoutThoughtCardForWidth:cardW stageHeight:stageH animated:NO];
 
-    _statusBarPill.bounds = CGRectMake(0, 0, stageW - 32.0f, 28.0f);
-    _statusBarPill.center = CGPointMake(stageW * 0.5f, 14.0f + 12.0f);
+    _statusBarPill.bounds = CGRectMake(0, 0, stageW - 32.0f, 24.0f);
+    _statusBarPill.center = CGPointMake(stageW * 0.5f, (isLandscape ? 10.0f : 14.0f) + 12.0f);
 
-    _clockLabel.frame = CGRectMake(95.0f, 0, stageW - 32.0f - 170.0f, 28.0f);
-    _batteryLabel.frame = CGRectMake(stageW - 32.0f - 75.0f, 0, 63.0f, 28.0f);
-    _waveformContainer.bounds = CGRectMake(0, 0, 80.0f, 20.0f);
-    _waveformContainer.center = CGPointMake(stageW * 0.5f, centerY + eyeH * 0.5f + (isLandscape ? 12.0f : 24.0f));
+    _clockLabel.frame = CGRectMake(0.0f, 0, 76.0f, 24.0f);
+    _connectionLabel.frame = CGRectMake(76.0f, 0, stageW - 32.0f - 152.0f, 24.0f);
+    _batteryLabel.frame = CGRectMake(stageW - 32.0f - 76.0f, 0, 76.0f, 24.0f);
+    _waveformContainer.bounds = CGRectMake(0, 0, 80.0f, 18.0f);
+    _waveformContainer.center = CGPointMake(stageW * 0.5f, (lm.waveformTop + lm.waveformBottom) * 0.5f);
 }
 
 - (void)periodicPrune:(NSTimer *)timer {
@@ -2065,16 +2098,8 @@ typedef enum {
 }
 
 - (void)startBreathingCycle {
-    if (_reducedMotion) return;
-
-    CABasicAnimation *breatheScale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-    breatheScale.fromValue = [NSNumber numberWithFloat:1.0f];
-    breatheScale.toValue = [NSNumber numberWithFloat:1.018f];
-    breatheScale.duration = 4.2;
-    breatheScale.autoreverses = YES;
-    breatheScale.repeatCount = HUGE_VALF;
-    breatheScale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [_eyeContainer.layer addAnimation:breatheScale forKey:@"breatheScale"];
+    // Quiet intelligence at rest: no constant breathing loop on idle eyes.
+    [_eyeContainer.layer removeAnimationForKey:@"breatheScale"];
 }
 
 - (void)setReducedMotion:(BOOL)reduced {
@@ -2090,18 +2115,41 @@ typedef enum {
 
 - (void)updateClock {
     NSDateFormatter *df = [[[NSDateFormatter alloc] init] autorelease];
-    [df setDateFormat:@"HH:mm:ss"];
+    [df setDateFormat:@"HH:mm"];
     _clockLabel.text = [df stringFromDate:[NSDate date]];
 
     float batt = [UIDevice currentDevice].batteryLevel * 100.0f;
     UIDeviceBatteryState bState = [UIDevice currentDevice].batteryState;
-    if (bState == UIDeviceBatteryStateCharging || bState == UIDeviceBatteryStateFull) {
-        _connectionLabel.text = @"* USB 30-PIN";
-        _batteryLabel.text = [NSString stringWithFormat:@"⚡%d%%", (int)batt];
+    BOOL edgeConnected = (_edgeClient && _edgeClient.isConnected && !_hasConnectionError);
+    if (_hasConnectionError) {
+        _connectionLabel.text = @"OFFLINE";
+        _connectionLabel.textColor = [UIColor colorWithRed:0.890 green:0.416 blue:0.447 alpha:1.0]; // #E36A72
+    } else if (!edgeConnected) {
+        _connectionLabel.text = @"CONNECTING";
+        _connectionLabel.textColor = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
+    } else if (bState == UIDeviceBatteryStateCharging || bState == UIDeviceBatteryStateFull) {
+        _connectionLabel.text = @"USB ONLINE";
+        _connectionLabel.textColor = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
     } else {
-        _connectionLabel.text = @"* WI-FI";
-        _batteryLabel.text = [NSString stringWithFormat:@"%d%%", (int)batt];
+        _connectionLabel.text = @"ONLINE";
+        _connectionLabel.textColor = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
     }
+    if (bState == UIDeviceBatteryStateCharging || bState == UIDeviceBatteryStateFull) {
+        _batteryLabel.text = [NSString stringWithFormat:@"⚡%d%%", (int)batt];
+        if (_hasCriticalBatteryWarning) {
+            _hasCriticalBatteryWarning = NO;
+            [self updateHudVisibilityAnimated:YES];
+        }
+    } else {
+        _batteryLabel.text = [NSString stringWithFormat:@"%d%%", (int)batt];
+        if (_hasCriticalBatteryWarning && batt > 10.0f) {
+            _hasCriticalBatteryWarning = NO;
+            [self updateHudVisibilityAnimated:YES];
+        }
+    }
+    _batteryLabel.textColor = _hasCriticalBatteryWarning
+        ? [UIColor colorWithRed:0.914 green:0.722 blue:0.373 alpha:1.0] // #E9B85F
+        : [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
 }
 
 // ========================================================
@@ -2188,7 +2236,14 @@ typedef enum {
 }
 
 - (void)setExpression:(NSString *)expression {
-    [self setExpression:expression duration:0.28];
+    NSString *lower = [expression lowercaseString];
+    NSTimeInterval dur = 0.25;
+    if ([lower isEqualToString:@"alert"] || [lower isEqualToString:@"surprised"] || [lower isEqualToString:@"error"] || [lower isEqualToString:@"listening"]) {
+        dur = 0.18;
+    } else if ([lower isEqualToString:@"sleepy"] || [lower isEqualToString:@"sleep"] || [lower isEqualToString:@"asleep"]) {
+        dur = 0.55;
+    }
+    [self setExpression:expression duration:dur];
 }
 
 - (void)setExpression:(NSString *)expression duration:(NSTimeInterval)dur {
@@ -2286,9 +2341,9 @@ typedef enum {
     blinkRight.scaleX = 1.04f;
 
     __unsafe_unretained DeskCompanionViewController *weakSelf = self;
-    [self interpolateToLeft:blinkLeft right:blinkRight duration:0.060 easeOut:YES completion:^{
+    [self interpolateToLeft:blinkLeft right:blinkRight duration:0.080 easeOut:NO completion:^{
         if (!weakSelf) return;
-        [weakSelf interpolateToLeft:weakSelf->_leftTargetExpressionConfig right:weakSelf->_rightTargetExpressionConfig duration:0.110 easeOut:NO completion:^{
+        [weakSelf interpolateToLeft:weakSelf->_leftTargetExpressionConfig right:weakSelf->_rightTargetExpressionConfig duration:0.100 easeOut:YES completion:^{
             if (weakSelf) {
                 weakSelf->_isBlinking = NO;
             }
@@ -2327,33 +2382,70 @@ typedef enum {
 
 - (void)layoutThoughtCardForWidth:(CGFloat)cardW stageHeight:(CGFloat)stageH animated:(BOOL)animated {
     if (!_thoughtCard || !_statusSubtitleLabel) return;
-    CGFloat labelW = MAX(80.0f, cardW - 44.0f);
-    NSString *sub = _statusSubtitleLabel.text ? _statusSubtitleLabel.text : @"";
-    CGSize constrained = CGSizeMake(labelW, 84.0f);
-    CGSize textSize = [sub sizeWithFont:_statusSubtitleLabel.font
-                      constrainedToSize:constrained
-                          lineBreakMode:NSLineBreakByWordWrapping];
-    CGFloat subH = MAX(16.0f, ceilf(textSize.height));
-    CGFloat cardH = ClampF(27.0f + subH + 10.0f, 52.0f, 118.0f);
-    CGFloat clampedSubH = cardH - 37.0f;
     CGFloat stageW = cardW + 32.0f;
-    CGFloat prevH = CGRectGetHeight(_thoughtCard.bounds);
+    PAStageLayoutMetrics lm = PAComputeStageLayoutMetrics(stageW, stageH, 76.0f, 76.0f, 34.0f);
+
+    CGFloat labelW = MAX(80.0f, cardW - 16.0f);
+    NSString *sub = _statusSubtitleLabel.text ? _statusSubtitleLabel.text : @"";
+    BOOL hasSub = ([sub length] > 0);
+    CGFloat maxSubH = MAX(16.0f, lm.thoughtCardMaxH - 26.0f);
+    CGSize constrained = CGSizeMake(labelW, maxSubH);
+    CGSize textSize = hasSub ? [sub sizeWithFont:_statusSubtitleLabel.font
+                               constrainedToSize:constrained
+                                   lineBreakMode:NSLineBreakByWordWrapping] : CGSizeZero;
+    CGFloat subH = hasSub ? MAX(16.0f, ceilf(textSize.height)) : 0.0f;
+    CGFloat cardH = hasSub ? ClampF(24.0f + subH + 4.0f, 44.0f, lm.thoughtCardMaxH) : 26.0f;
+    CGFloat clampedSubH = hasSub ? MAX(16.0f, cardH - 24.0f) : 0.0f;
     _thoughtCard.bounds = CGRectMake(0, 0, cardW, cardH);
-    _thoughtCard.center = CGPointMake(stageW * 0.5f, stageH - cardH * 0.5f - 18.0f);
-    _statusSubtitleLabel.frame = CGRectMake(30.0f, 27.0f, labelW, clampedSubH);
-    if (animated && !_reducedMotion && fabsf((float)(cardH - prevH)) > 1.0f) {
-        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-        pulse.fromValue = @(0.985f);
-        pulse.toValue = @(1.0f);
-        pulse.duration = 0.16;
-        pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-        [_thoughtCard.layer addAnimation:pulse forKey:@"hudScaleSettling"];
+    _thoughtCard.center = CGPointMake(stageW * 0.5f, lm.thoughtCardBottom - cardH * 0.5f);
+    _statusTitleLabel.frame = CGRectMake(0.0f, 2.0f, cardW, 18.0f);
+    _statusSubtitleLabel.frame = CGRectMake(8.0f, 22.0f, labelW, clampedSubH);
+    _statusSubtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+}
+
+- (void)updateHudVisibilityAnimated:(BOOL)animated {
+    void (^applyAlpha)(void) = ^{
+        PAHudAlphaState alphas = PAComputeHudAlphas((int)self->_powerState,
+                                                    (bool)self->_zenMode,
+                                                    (bool)self->_hudTelemetryVisible,
+                                                    (bool)self->_isSpeaking,
+                                                    (bool)self->_isRecording,
+                                                    (bool)self->_wakeUtteranceInFlight,
+                                                    (bool)self->_isWakeHearing,
+                                                    ([self currentConvState] == PAConvStateAwaitingUserReply),
+                                                    (bool)self->_hudTransientThoughtActive,
+                                                    (bool)self->_hasCriticalBatteryWarning,
+                                                    (bool)self->_hasConnectionError);
+        self->_statusBarPill.alpha = alphas.statusBarAlpha;
+        self->_thoughtCard.alpha = alphas.thoughtCardAlpha;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:applyAlpha completion:nil];
+    } else {
+        applyAlpha();
     }
 }
 
 - (void)setStatusTitle:(NSString *)title subtitle:(NSString *)subtitle {
+    BOOL preserveCritical = ((_hasConnectionError && ![title isEqualToString:@"OFFLINE"]) ||
+                             (_hasCriticalBatteryWarning && ![title isEqualToString:@"Low battery"] && ![title isEqualToString:@"LOW BATTERY"] && !_hasConnectionError));
+    if (preserveCritical) {
+        [self updateHudVisibilityAnimated:YES];
+        return;
+    }
     [UIView transitionWithView:_thoughtCard duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
-        if (title) self->_statusTitleLabel.text = title;
+        if (title) {
+            self->_statusTitleLabel.text = [title uppercaseString];
+            if (self->_hasConnectionError || [title isEqualToString:@"Turn failed"] || [title isEqualToString:@"TURN FAILED"]) {
+                self->_statusTitleLabel.textColor = [UIColor colorWithRed:0.890 green:0.416 blue:0.447 alpha:1.0]; // #E36A72
+            } else if (self->_hasCriticalBatteryWarning) {
+                self->_statusTitleLabel.textColor = [UIColor colorWithRed:0.914 green:0.722 blue:0.373 alpha:1.0]; // #E9B85F
+            } else if ([title isEqualToString:@"Awaiting reply"] || [title isEqualToString:@"AWAITING REPLY"]) {
+                self->_statusTitleLabel.textColor = [UIColor colorWithRed:0.439 green:0.812 blue:0.655 alpha:1.0]; // #70CFA7
+            } else {
+                self->_statusTitleLabel.textColor = [UIColor colorWithRed:0.439 green:0.867 blue:0.949 alpha:1.0]; // #70DDF2
+            }
+        }
         if (subtitle) self->_statusSubtitleLabel.text = subtitle;
     } completion:nil];
     CGRect stageBounds = _eyeContainer ? _eyeContainer.bounds : self.view.bounds;
@@ -2362,18 +2454,32 @@ typedef enum {
     if (stageW > 64.0f && stageH > 64.0f) {
         [self layoutThoughtCardForWidth:(stageW - 32.0f) stageHeight:stageH animated:YES];
     }
+    [self updateHudVisibilityAnimated:YES];
 }
 
 // ========================================================
-// AUDIO SPECTRUM VISUALIZER (Speaking / Listening)
+// AUDIO SPECTRUM VISUALIZER (CALayer Transform, Real Metering + Deterministic Cadence)
 // ========================================================
+- (void)updateWaveformWithNormalizedLevel:(float)norm {
+    float clamped = ClampF(norm, 0.12f, 1.0f);
+    CGFloat multipliers[5] = { 0.45f, 0.85f, 1.0f, 0.75f, 0.50f };
+    for (int i = 0; i < 5; i++) {
+        if (_waveBars[i]) {
+            CGFloat scaleY = ClampF(clamped * multipliers[i], 0.15f, 1.0f);
+            _waveBars[i].layer.transform = CATransform3DMakeScale(1.0f, scaleY, 1.0f);
+        }
+    }
+}
+
 - (void)setSpeaking:(BOOL)speaking {
     _isSpeaking = speaking;
     if (speaking) {
         [UIView animateWithDuration:0.2 animations:^{
             self->_waveformContainer.alpha = 1.0;
         }];
-        if (!_waveTimer) {
+        BOOL hasRealMeter = ((_audioPlayer && [_audioPlayer isPlaying]) || (_audioRecorder && [_audioRecorder isRecording]));
+        if (!hasRealMeter && !_waveTimer) {
+            _speakingWavePhase = 0.0f;
             _waveTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 target:self selector:@selector(animateWaveBars) userInfo:nil repeats:YES];
         }
     } else {
@@ -2382,22 +2488,26 @@ typedef enum {
         [UIView animateWithDuration:0.25 animations:^{
             self->_waveformContainer.alpha = 0.0;
             for (int i = 0; i < 5; i++) {
-                CGRect bf = self->_waveBars[i].frame;
-                bf.size.height = 4.0;
-                bf.origin.y = 10.0 - 2.0;
-                self->_waveBars[i].frame = bf;
+                if (self->_waveBars[i]) {
+                    self->_waveBars[i].layer.transform = CATransform3DMakeScale(1.0f, 0.20f, 1.0f);
+                }
             }
         }];
     }
+    [self updateHudVisibilityAnimated:YES];
 }
 
 - (void)animateWaveBars {
+    if ((_audioPlayer && [_audioPlayer isPlaying]) || (_audioRecorder && [_audioRecorder isRecording])) {
+        return;
+    }
+    _speakingWavePhase += 0.45f;
     for (int i = 0; i < 5; i++) {
-        CGFloat h = 4.0 + (arc4random_uniform(18));
-        CGRect bf = _waveBars[i].frame;
-        bf.size.height = h;
-        bf.origin.y = (20.0 - h) / 2.0;
-        _waveBars[i].frame = bf;
+        if (_waveBars[i]) {
+            float wave = 0.5f + 0.5f * sinf(_speakingWavePhase + (float)i * 0.85f);
+            CGFloat scaleY = ClampF(0.22f + 0.68f * wave, 0.18f, 0.95f);
+            _waveBars[i].layer.transform = CATransform3DMakeScale(1.0f, scaleY, 1.0f);
+        }
     }
 }
 
@@ -2440,6 +2550,10 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 
 - (void)handleSingleTap:(UITapGestureRecognizer *)gesture {
     [self registerUserActivityWithReason:@"screen_touch"];
+    if (!_zenMode) {
+        _hudTelemetryVisible = YES;
+        [self updateHudVisibilityAnimated:YES];
+    }
     if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
         [self playSoundNamed:@"tink"];
@@ -2468,7 +2582,8 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
         if (_edgeClient && _edgeClient.isConnected) {
             [_edgeClient sendJSON:@{ @"type": @"conversation_interrupted" }];
         }
-        [self setStatusTitle:@"TARS // INTERRUPTED" subtitle:@"Listening for your reply..."];
+        [self setExpression:@"awaiting_reply" duration:0.20];
+        [self setStatusTitle:@"Awaiting reply" subtitle:@"Listening for follow-up"];
         [self scheduleWakeListenerRestart:0.15];
         return;
     }
@@ -2640,11 +2755,8 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     [self playSoundNamed:@"confirm"];
 
-    [UIView animateWithDuration:0.3 animations:^{
-        CGFloat alpha = self->_zenMode ? 0.0 : 1.0;
-        self->_statusBarPill.alpha = alpha;
-        self->_thoughtCard.alpha = alpha;
-    }];
+    _hudTelemetryVisible = !_zenMode;
+    [self updateHudVisibilityAnimated:YES];
 }
 
 // ========================================================
@@ -3611,11 +3723,9 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             if (!blockSelf) return;
             blockSelf->_eyeContainer.alpha = 1.0f;
             blockSelf->_scanlineOverlay.alpha = 1.0f;
-            if (!blockSelf->_zenMode) {
-                blockSelf->_statusBarPill.alpha = 1.0f;
-                blockSelf->_thoughtCard.alpha = 1.0f;
-            }
         } completion:nil];
+        _hudTelemetryVisible = YES;
+        [self updateHudVisibilityAnimated:YES];
 
         BOOL fromStandbyOrAmbient = (prevState == MonolithPowerStateObsidianStandby || prevState == MonolithPowerStateAmbientIdle);
         BOOL shouldEmitAbsence = PAWakeShouldEmitAbsenceReturn(fromStandbyOrAmbient,
@@ -3635,10 +3745,12 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         }
         [self setExpression:@"neutral" duration:0.22];
         [self lookAtX:0.0f y:0.0f duration:0.20];
-        [self setStatusTitle:@"TARS // ONLINE" subtitle:[NSString stringWithFormat:@"Wake: %@", reasonStr]];
+        [self setStatusTitle:@"STANDBY" subtitle:@""];
         [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateAmbientIdle) {
         // Dim via UIKit brightness and layer alpha so iOS 6.1.3 keeps touch delivery active.
+        _hudTelemetryVisible = NO;
+        _isWakeHearing = NO;
         float ambientBrightness = PAAmbientIdleDimmedBrightness(_activeBrightness);
         _currentBacklightFactor = ClampF(ambientBrightness / MAX(0.30f, _activeBrightness), 0.12f, 0.35f);
         [UIScreen mainScreen].brightness = ambientBrightness;
@@ -3660,16 +3772,16 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             if (!blockSelf) return;
             blockSelf->_eyeContainer.alpha = 0.28f;
             blockSelf->_scanlineOverlay.alpha = 0.35f;
-            CGFloat hudAlpha = blockSelf->_zenMode ? 0.0f : 0.35f;
-            blockSelf->_statusBarPill.alpha = hudAlpha;
-            blockSelf->_thoughtCard.alpha = hudAlpha;
         } completion:nil];
+        [self updateHudVisibilityAnimated:YES];
 
         [self setExpression:@"sleepy" duration:0.45];
         [self lookAtX:0.0f y:0.0f duration:0.35];
-        [self setStatusTitle:@"STANDBY // AMBIENT IDLE" subtitle:@"Awaiting desk activity"];
+        [self setStatusTitle:@"Ambient idle" subtitle:@""];
         [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateObsidianStandby) {
+        _hudTelemetryVisible = NO;
+        _isWakeHearing = NO;
         [self stopWakeListener];
         if (_blinkTimer) {
             [_blinkTimer invalidate];
@@ -3683,7 +3795,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             [_reactionTimer invalidate];
             _reactionTimer = nil;
         }
-        [self setStatusTitle:@"STANDBY // OBSIDIAN" subtitle:@"Pitch-black monolith sleep"];
+        [self setStatusTitle:@"Standby" subtitle:@""];
         NSUInteger currentGen = _lifecycleGen;
         __block DeskCompanionViewController *blockSelf = self;
         [UIView animateWithDuration:0.45 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
@@ -3871,7 +3983,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [_currentAudioPath release];
         _currentAudioPath = [path copy];
         [self setSpeaking:YES];
-        [self setStatusTitle:@"AGENT SPEAKING //" subtitle:[path lastPathComponent]];
+        [self setStatusTitle:@"Speaking" subtitle:(_edgeLastSpeech ? _edgeLastSpeech : @"")];
 
         _micMeterTimer = [NSTimer scheduledTimerWithTimeInterval:0.05
                                                           target:self
@@ -3915,19 +4027,22 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         _conversationState = PAConvStateAwaitingUserReply;
         _awaitingReplyUntil = CACurrentMediaTime() + 25.0;
         if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
-        [self setStatusTitle:@"TARS // AWAITING REPLY" subtitle:@"Listening for your reply..."];
+        [self setExpression:@"awaiting_reply" duration:0.22];
+        [self setStatusTitle:@"Awaiting reply" subtitle:@"Listening for follow-up"];
     } else {
         _pendingExpectReply = NO;
         _conversationState = PAConvStateIdleWakeListening;
         _awaitingReplyUntil = 0.0;
         if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
-        [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
+        [self setStatusTitle:@"STANDBY" subtitle:@""];
     }
     if (_reactionTimer) {
         [_reactionTimer invalidate];
         _reactionTimer = nil;
     }
-    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    if ([self currentConvState] != PAConvStateAwaitingUserReply) {
+        _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    }
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
@@ -3949,12 +4064,14 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     _conversationState = PAConvStateIdleWakeListening;
     _awaitingReplyUntil = 0.0;
     if (convLocked) pthread_mutex_unlock(&_convTimingMutex);
-    [self setStatusTitle:@"PHYSICAL AGENT // ONLINE" subtitle:@"Desk companion active"];
+    [self setStatusTitle:@"Online" subtitle:@""];
     if (_reactionTimer) {
         [_reactionTimer invalidate];
         _reactionTimer = nil;
     }
-    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    if ([self currentConvState] != PAConvStateAwaitingUserReply) {
+        _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    }
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
@@ -3994,16 +4111,8 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         return;
     }
 
-    float norm = ClampF((power + 50.0f) / 45.0f, 0.10f, 1.0f);
-    CGFloat barH = 20.0f;
-    CGFloat multipliers[5] = { 0.45f, 0.85f, 1.0f, 0.75f, 0.50f };
-    for (int i = 0; i < 5; i++) {
-        CGFloat h = ClampF(barH * norm * multipliers[i], 3.0f, barH);
-        CGRect bf = _waveBars[i].frame;
-        bf.size.height = h;
-        bf.origin.y = (barH - h) * 0.5f;
-        _waveBars[i].frame = bf;
-    }
+    float norm = ClampF((power + 50.0f) / 45.0f, 0.12f, 1.0f);
+    [self updateWaveformWithNormalizedLevel:norm];
 }
 
 // Pixel-Exact Retina Screen Capture
@@ -4237,6 +4346,12 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         BOOL convLocked2 = (_convTimingMutexInit && pthread_mutex_lock(&_convTimingMutex) == 0);
         _conversationState = PAConvStateIdleWakeListening;
         if (convLocked2) pthread_mutex_unlock(&_convTimingMutex);
+        if (_powerState == MonolithPowerStateActive && [_currentExpression isEqualToString:@"awaiting_reply"]) {
+            [self setExpression:@"neutral" duration:0.22];
+        }
+        if (!_hasCriticalBatteryWarning && !_hasConnectionError) {
+            [self setStatusTitle:@"STANDBY" subtitle:@""];
+        }
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
     }
 
@@ -4265,14 +4380,21 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     float batt = [UIDevice currentDevice].batteryLevel;
     UIDeviceBatteryState bState = [UIDevice currentDevice].batteryState;
     if (batt >= 0.0f && batt <= 0.10f && bState == UIDeviceBatteryStateUnplugged) {
+        BOOL wasWarning = _hasCriticalBatteryWarning;
+        _hasCriticalBatteryWarning = YES;
         BOOL sameAlert = (_lastCriticalAlertType && [_lastCriticalAlertType isEqualToString:@"low_battery"]);
-        if (!sameAlert || (now - _lastCriticalAlertTime) >= 1800.0) {
+        if (!wasWarning || !sameAlert || (now - _lastCriticalAlertTime) >= 1800.0) {
             _lastCriticalAlertTime = now;
             [_lastCriticalAlertType release];
             _lastCriticalAlertType = [@"low_battery" copy];
-            [self setStatusTitle:@"CRITICAL // LOW BATTERY" subtitle:@"Battery at or below 10%. Connect dock power."];
-            [self setExpression:@"angry" duration:0.3];
+            [self setStatusTitle:@"Low battery" subtitle:@"Connect dock power."];
+            [self setExpression:@"error" duration:0.3];
+        } else {
+            [self updateHudVisibilityAnimated:YES];
         }
+    } else if (_hasCriticalBatteryWarning && (bState != UIDeviceBatteryStateUnplugged || batt > 0.10f)) {
+        _hasCriticalBatteryWarning = NO;
+        [self updateHudVisibilityAnimated:YES];
     }
 
     NSTimeInterval cooldown = 45.0 + (NSTimeInterval)MIN(_ignoreStreak, (NSUInteger)6) * 30.0;
@@ -4504,7 +4626,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         if (!path || err) {
             NSLog(@"[EdgeWS] Vision snapshot failed: %@", err ? [err localizedDescription] : @"missing_path");
             if (self->_statusSubtitleLabel) {
-                self->_statusSubtitleLabel.text = @"Camera capture failed";
+                [self setStatusTitle:nil subtitle:@"Camera capture failed"];
             }
             [self setExpression:@"neutral"];
             return;
@@ -4516,7 +4638,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     if (self->_statusSubtitleLabel) {
-                        self->_statusSubtitleLabel.text = @"Camera image read failed";
+                    [self setStatusTitle:nil subtitle:@"Camera image read failed"];
                     }
                     [self setExpression:@"neutral"];
                 });
@@ -4565,15 +4687,15 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     NSString *cam = ([_activeCamera isEqualToString:@"back"]) ? @"back" : @"front";
 
     [self registerUserActivityWithReason:@"edge_voice_turn"];
-    [self setExpression:@"curious"];
+    [self setExpression:@"listening"];
     NSString *sub = useVAD
-        ? (withVision ? @"Listening + vision... (tap to send)" : @"Listening... (tap to send)")
-        : (withVision ? @"Recording voice + vision..." : @"Recording voice...");
-    [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
+        ? (withVision ? @"Listening with vision (tap to send)" : @"Listening (tap to send)")
+        : (withVision ? @"Recording voice + vision" : @"Recording voice");
+    [self setStatusTitle:@"Listening" subtitle:sub];
 
     void (^dispatchVoicePayload)(NSString *, NSString *) = ^(NSString *audioPath, NSString *imagePath) {
         [self setExpression:@"thinking"];
-        [self setStatusTitle:@"EDGE MONOLITH // THINKING" subtitle:(imagePath ? @"Sending voice + vision..." : @"Sending voice to edge...")];
+        [self setStatusTitle:@"Thinking" subtitle:(imagePath ? @"Processing voice + vision" : @"Processing voice")];
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             NSData *audioData = [NSData dataWithContentsOfFile:audioPath];
@@ -4581,7 +4703,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     if (self->_statusSubtitleLabel) {
-                        self->_statusSubtitleLabel.text = @"Voice file read failed";
+                    [self setStatusTitle:nil subtitle:@"Voice file read failed"];
                     }
                     [self setExpression:@"neutral"];
                 });
@@ -4635,7 +4757,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         if (err || !path || size == 0) {
             NSLog(@"[EdgeWS] Voice recording failed: %@", err ? [err localizedDescription] : @"empty_recording");
             if (self->_statusSubtitleLabel) {
-                self->_statusSubtitleLabel.text = @"Voice capture failed";
+                [self setStatusTitle:nil subtitle:@"Voice capture failed"];
             }
             [self setExpression:@"neutral"];
             return;
@@ -4656,7 +4778,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         }];
     }];
     if (_isRecording) {
-        [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
+        [self setStatusTitle:@"LISTENING" subtitle:sub];
     }
     return YES;
 }
@@ -4684,7 +4806,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     NSUInteger idx = current ? [accents indexOfObject:current] : NSNotFound;
     NSString *next = (idx == NSNotFound) ? [accents objectAtIndex:0] : [accents objectAtIndex:((idx + 1) % [accents count])];
     if (![self setEdgeVoiceSpeaker:next]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -4707,7 +4829,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         return;
     }
     if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -4721,7 +4843,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         return;
     }
     if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -4819,6 +4941,28 @@ static NSData *NewWAVFromRing(const int16_t *ring,
     if (notifyEdge && _edgeClient && _edgeClient.isConnected) {
         [_edgeClient sendJSON:@{ @"type": @"conversation_timeout" }];
     }
+    void (^resetHud)(void) = ^{
+        if (self->_powerState == MonolithPowerStateActive &&
+            !self->_isSpeaking && !self->_isRecording &&
+            !self->_wakeUtteranceInFlight && !self->_isWakeHearing) {
+            if ([self->_currentExpression isEqualToString:@"awaiting_reply"]) {
+                [self setExpression:@"neutral" duration:0.22];
+            }
+            if (!self->_hasCriticalBatteryWarning && !self->_hasConnectionError) {
+                [self setStatusTitle:@"STANDBY" subtitle:@""];
+            }
+        }
+        [self updateHudVisibilityAnimated:YES];
+    };
+    if ([NSThread isMainThread]) {
+        resetHud();
+    } else {
+        DeskCompanionViewController *strongSelf = [self retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            resetHud();
+            [strongSelf release];
+        });
+    }
 }
 
 - (void)onWakeAudioSamples:(const int16_t *)samples count:(NSUInteger)count {
@@ -4900,7 +5044,16 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             _wakeSpeechSampleCount = preRoll;
             PAWakeSpeechGateOnset(&_wakeSpeechGateState, metrics, (uint32_t)count);
             NSLog(@"[Wake] Speech onset detected (%.1f dBFS, floor %.1f dBFS)", dbfs, _wakeNoiseFloorDB);
-            [self setWakeListeningVisualState:YES levelDB:dbfs];
+            NSUInteger onsetGen = _wakeGen;
+            DeskCompanionViewController *strongSelf = [self retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (strongSelf->_wakeGen == onsetGen &&
+                    strongSelf->_wakeSpeechActive &&
+                    !strongSelf->_wakeUtteranceInFlight) {
+                    [strongSelf setWakeListeningVisualState:YES levelDB:dbfs];
+                }
+                [strongSelf release];
+            });
         } else {
             _wakeNoiseFloorDB = (_wakeNoiseFloorDB * 0.92f) + (clampedFloorSample * 0.08f);
         }
@@ -4963,31 +5116,56 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             }
         }
     } else {
-        [self updateWakeWaveformLevel:dbfs];
+        int32_t dbfsBits = 0;
+        memcpy(&dbfsBits, &dbfs, sizeof(dbfsBits));
+        int32_t prevBits = _pendingWakeDBFSBits;
+        while (!OSAtomicCompareAndSwap32Barrier(prevBits, dbfsBits, &_pendingWakeDBFSBits)) {
+            prevBits = _pendingWakeDBFSBits;
+        }
+        if (OSAtomicCompareAndSwap32Barrier(0, 1, &_wakeWaveDispatchPending)) {
+            NSUInteger waveGen = _wakeGen;
+            DeskCompanionViewController *strongSelf = [self retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                int32_t curBits = OSAtomicAdd32Barrier(0, &strongSelf->_pendingWakeDBFSBits);
+                float latestDB = -60.0f;
+                memcpy(&latestDB, &curBits, sizeof(latestDB));
+                OSAtomicCompareAndSwap32Barrier(1, 0, &strongSelf->_wakeWaveDispatchPending);
+                if (strongSelf->_wakeGen == waveGen &&
+                    strongSelf->_wakeSpeechActive &&
+                    !strongSelf->_wakeUtteranceInFlight) {
+                    [strongSelf updateWakeWaveformLevel:latestDB];
+                }
+                [strongSelf release];
+            });
+        }
     }
 }
 
 - (void)updateWakeWaveformLevel:(float)dbfs {
     if (_isSpeaking || _isRecording || !_waveformContainer) return;
     float norm = ClampF((dbfs + 50.0f) / 40.0f, 0.15f, 1.0f);
-    CGFloat barH = 20.0f;
-    CGFloat multipliers[5] = { 0.45f, 0.85f, 1.0f, 0.75f, 0.50f };
-    for (int i = 0; i < 5; i++) {
-        if (_waveBars[i]) {
-            CGFloat h = MAX(3.0f, barH * norm * multipliers[i]);
-            _waveBars[i].bounds = CGRectMake(0, 0, 3.0f, h);
-        }
-    }
+    [self updateWaveformWithNormalizedLevel:norm];
 }
 
 - (void)setWakeListeningVisualState:(BOOL)hearing levelDB:(float)dbfs {
-    if (_powerState != MonolithPowerStateActive) return;
+    if (![NSThread isMainThread]) {
+        DeskCompanionViewController *strongSelf = [self retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf setWakeListeningVisualState:hearing levelDB:dbfs];
+            [strongSelf release];
+        });
+        return;
+    }
+    if (_powerState != MonolithPowerStateActive) {
+        _isWakeHearing = NO;
+        return;
+    }
     if (hearing) {
+        _isWakeHearing = YES;
         if (!_isSpeaking && !_isRecording && !_isInterpolating) {
-            [self setExpression:@"curious" duration:0.15];
+            [self setExpression:@"listening" duration:0.15];
         }
-        if (_statusTitleLabel) _statusTitleLabel.text = @"TARS // HEARING YOU";
-        if (_statusSubtitleLabel) _statusSubtitleLabel.text = @"Listening...";
+        [self setStatusTitle:@"Listening" subtitle:@""];
         if (_statusDot) {
             UIColor *cyan = [UIColor colorWithRed:0.0f green:0.95f blue:1.0f alpha:1.0f];
             _statusDot.backgroundColor = cyan;
@@ -5000,15 +5178,26 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             [self updateWakeWaveformLevel:dbfs];
         }
     } else {
+        _isWakeHearing = NO;
         if (!_isSpeaking && !_isRecording && !_isInterpolating &&
-            [_currentExpression isEqualToString:@"curious"]) {
-            [self setExpression:@"neutral" duration:0.20];
+            ([_currentExpression isEqualToString:@"listening"] || [_currentExpression isEqualToString:@"curious"])) {
+            if ([self currentConvState] == PAConvStateAwaitingUserReply) {
+                [self setExpression:@"awaiting_reply" duration:0.20];
+            } else {
+                [self setExpression:@"neutral" duration:0.20];
+            }
         }
         if (!_isSpeaking && !_isRecording && _waveformContainer) {
             [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
                 self->_waveformContainer.alpha = 0.0f;
+                for (int i = 0; i < 5; i++) {
+                    if (self->_waveBars[i]) {
+                        self->_waveBars[i].layer.transform = CATransform3DMakeScale(1.0f, 0.20f, 1.0f);
+                    }
+                }
             } completion:nil];
         }
+        [self updateHudVisibilityAnimated:YES];
         if (!_isSpeaking && !_isRecording) {
             BOOL connected = (_edgeClient && _edgeClient.isConnected);
             if (_statusDot) {
@@ -5018,17 +5207,15 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                 _statusDot.backgroundColor = idleColor;
                 _statusDot.layer.shadowColor = idleColor.CGColor;
             }
-            if (_statusTitleLabel) {
-                _statusTitleLabel.text = connected
-                    ? (_wakeListeningActive ? @"EDGE MONOLITH // ARMED" : @"EDGE MONOLITH // ONLINE")
-                    : @"PHYSICAL AGENT // ONLINE";
+            if (_statusTitleLabel && !_hasCriticalBatteryWarning && !_hasConnectionError) {
+                _statusTitleLabel.text = ([self currentConvState] == PAConvStateAwaitingUserReply)
+                    ? @"AWAITING REPLY"
+                    : (connected ? @"STANDBY" : @"OFFLINE");
             }
-            if (_statusSubtitleLabel) {
-                _statusSubtitleLabel.text = (_conversationState == PAConvStateAwaitingUserReply)
-                    ? @"Listening for your reply..."
-                    : (_wakeListeningActive
-                        ? @"Say 'Hey TARS' or tap to speak"
-                        : @"Desk companion active");
+            if (_statusSubtitleLabel && !_hasCriticalBatteryWarning && !_hasConnectionError) {
+                _statusSubtitleLabel.text = ([self currentConvState] == PAConvStateAwaitingUserReply)
+                    ? @"Listening for follow-up"
+                    : @"";
             }
         }
     }
@@ -5040,6 +5227,8 @@ static NSData *NewWAVFromRing(const int16_t *ring,
         _wakeResponseTimer = nil;
     }
     _wakeUtteranceInFlight = NO;
+    _isWakeHearing = NO;
+    [self updateHudVisibilityAnimated:YES];
 }
 
 - (void)onWakeResponseTimeout:(NSTimer *)timer {
@@ -5084,7 +5273,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                         (unsigned long)(++_turnCounter)];
 
     if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
-        _statusSubtitleLabel.text = wasAwaitingReply ? @"Processing reply..." : @"Checking wake phrase...";
+        [self setStatusTitle:nil subtitle:(wasAwaitingReply ? @"Processing reply..." : @"Checking wake phrase...")];
     }
 
     NSUInteger targetGen = _edgeSessionGen;
@@ -5399,7 +5588,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!finalPayload) {
                     if (blockSelf->_statusSubtitleLabel) {
-                        blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
+                        [blockSelf setStatusTitle:nil subtitle:@"Photo encoding failed"];
                     }
                     [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Photo encoding failed"];
                     [blockSelf playSoundNamed:@"tink"];
@@ -5551,9 +5740,15 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     _asyncPrepGen++;
     PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
-    if (_statusTitleLabel) {
-        _statusTitleLabel.text = @"EDGE MONOLITH // ONLINE";
+    _hasConnectionError = NO;
+    if (!_hasCriticalBatteryWarning) {
+        if ([_currentExpression isEqualToString:@"error"]) {
+            [self setExpression:@"neutral" duration:0.22];
+        }
+        [self setStatusTitle:@"STANDBY" subtitle:@""];
     }
+    [self updateClock];
+    [self updateHudVisibilityAnimated:YES];
 }
 
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
@@ -5565,9 +5760,13 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     [self clearWakeInFlight];
     [self stopWakeListener];
     NSLog(@"[EdgeWS] Disconnected: %@", [error localizedDescription]);
-    if (_statusTitleLabel) {
-        _statusTitleLabel.text = @"PHYSICAL AGENT // ONLINE";
-    }
+    _hasConnectionError = YES;
+    NSString *errSub = ([error localizedDescription] && [[error localizedDescription] length] > 0)
+        ? [error localizedDescription]
+        : @"Reconnecting...";
+    [self setStatusTitle:@"OFFLINE" subtitle:errSub];
+    [self setExpression:@"error" duration:0.22];
+    [self updateClock];
 }
 
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didReceiveJSON:(NSDictionary *)json {
@@ -5654,10 +5853,33 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         NSString *errCode = [json objectForKey:@"error"];
         NSLog(@"[EdgeWS] Turn error: %@", json);
         [self setWakeListeningVisualState:NO levelDB:-60.0f];
-        if (_statusSubtitleLabel && [errCode isKindOfClass:[NSString class]]) {
-            [self setStatusTitle:nil subtitle:[NSString stringWithFormat:@"Edge error: %@", errCode]];
-        }
-        [self setExpression:@"neutral"];
+        NSString *errDesc = [errCode isKindOfClass:[NSString class]] ? errCode : @"unknown";
+        [self setStatusTitle:@"TURN FAILED" subtitle:errDesc];
+        [self setExpression:@"error"];
+        _hudTransientThoughtActive = YES;
+        [self updateHudVisibilityAnimated:YES];
+        NSUInteger tGen = ++_hudTransientGen;
+        DeskCompanionViewController *strongSelf = [self retain];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (strongSelf->_hudTransientGen == tGen) {
+                strongSelf->_hudTransientThoughtActive = NO;
+                if (!strongSelf->_hasConnectionError && !strongSelf->_hasCriticalBatteryWarning) {
+                    if ([strongSelf->_statusTitleLabel.text isEqualToString:@"TURN FAILED"]) {
+                        if ([strongSelf currentConvState] == PAConvStateAwaitingUserReply) {
+                            [strongSelf setStatusTitle:@"AWAITING REPLY" subtitle:@"Listening for follow-up"];
+                        } else {
+                            [strongSelf setStatusTitle:@"STANDBY" subtitle:@""];
+                        }
+                    }
+                    if (strongSelf->_powerState == MonolithPowerStateActive &&
+                        [strongSelf->_currentExpression isEqualToString:@"error"]) {
+                        [strongSelf setExpression:@"neutral"];
+                    }
+                }
+                [strongSelf updateHudVisibilityAnimated:YES];
+            }
+            [strongSelf release];
+        });
         [self scheduleWakeListenerRestart:0.8];
         return;
     }
