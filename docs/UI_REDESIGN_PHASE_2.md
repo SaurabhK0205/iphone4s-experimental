@@ -15,7 +15,7 @@
 ## 2. Design Decisions & Spec Reconciliation
 
 1. **Canvas & Shadow Invariant**: Retained `#000000` pure black background and `shadowOpacity = 0.0f` on `ProceduralEyeView` rather than `#030406` and `16pt` shadow blur referenced in `DESIGN.md`. Pure black blends seamlessly with the iPhone 4S black glass bezel, and zero `CALayer` shadow blur avoids expensive offscreen fill-rate passes on the PowerVR SGX543MP2 GPU.
-2. **State-Driven Contextual HUD (Hybrid Instrument)**: Replaced permanently hidden `_zenMode = YES` default with `_zenMode = NO` paired with automatic inactivity fade-out (`12.0s` timer) for `_statusBarPill` and state-gated visibility for `_thoughtCard`. At rest in Idle, the screen returns to pure black with living eyes. Double-tap `toggleZenMode` remains intact as a manual pure-face override.
+2. **State-Driven Contextual HUD (Hybrid Instrument)**: Replaced permanently hidden `_zenMode = YES` default with `_zenMode = NO` paired with automatic inactivity fade-out (`12.0s` timer) for `_statusBarPill` and state-gated visibility for `_thoughtCard`. At rest in Idle, the screen returns to pure black with living eyes. Two-finger tap `toggleZenMode` remains intact as a manual pure-face override.
 3. **Critical Warning Persistence**: `_hasCriticalBatteryWarning` (battery `<= 10%` unplugged) and `_hasConnectionError` (Edge WebSocket disconnected) keep both `_thoughtCard` and `_statusBarPill` visible (including dimmed visibility in `AmbientIdle` when `!_zenMode`) until the underlying condition resolves.
 4. **Geometry-First Expression Semantics**: Added dedicated `"listening"`, `"awaiting_reply"`, and `"error"` presets in `GetEmotionPreset` so every core state has distinct eyelid/aperture geometry in grayscale, reinforced by semantic color rather than depending solely on color.
 
@@ -23,7 +23,7 @@
 
 | Before | After | Why |
 |---|---|---|
-| `_zenMode = YES` by default; `_statusBarPill` and `_thoughtCard` invisible unless double-tapped | `_zenMode = NO` with Hybrid Instrument contextual HUD; telemetry auto-hides after `12.0s` of inactivity and `_thoughtCard` appears only during active states or critical warnings | Keeps idle screen minimal while surfacing listening, thinking, speaking, reply, battery, and offline states automatically |
+| `_zenMode = YES` by default; `_statusBarPill` and `_thoughtCard` invisible unless two-finger tapped | `_zenMode = NO` with Hybrid Instrument contextual HUD; telemetry auto-hides after `12.0s` of inactivity and `_thoughtCard` appears only during active states or critical warnings | Keeps idle screen minimal while surfacing listening, thinking, speaking, reply, battery, and offline states automatically |
 | `ScanlineOverlayView` `_scanlineOpacity = 0.20f` | `_scanlineOpacity = 0.10f` | Subtle CRT texture without washing out eye contrast or dim states |
 | `animateWaveBars` uses `arc4random_uniform(18)` and mutates `UIView.frame` on `_waveTimer`, overwriting real `AVAudioPlayer` metering | Unified `updateWaveformWithNormalizedLevel:` using `CALayer` `transform` (`CATransform3DMakeScale`); real `AVAudioPlayer`/`AVAudioRecorder` `averagePowerForChannel:0` and mic `dbfs` drive the bars when available, and a deterministic phase-stepped sine cadence is used only when speaking without an active player/recorder | Eliminates fabricated random audio visualization and eliminates per-tick `UIView.frame` layout thrashing |
 | `blink` runs `0.060s` ease-out close / `0.110s` ease-in open | `0.080s` ease-in close / `0.100s` ease-out open | Natural physical eyelid snap |
@@ -33,7 +33,7 @@
 
 ## 4. Eye Dimensions Selected & Reproducible Layout Comparison
 
-Computed directly from `PAComputeStageLayoutMetrics` in [PAHudLayoutPolicy.h](file:///Users/thismac/projects/found_iphone4s_ui_phase2/PhysicalAgent/PAHudLayoutPolicy.h) (verified by `testHudLayoutAndZenPolicy` in [test_native_audit.m](file:///Users/thismac/projects/found_iphone4s_ui_phase2/tests/test_native_audit.m)):
+Computed directly from `PAComputeStageLayoutMetrics` in [PAHudLayoutPolicy.h](../PhysicalAgent/PAHudLayoutPolicy.h) (verified by `testHudLayoutAndZenPolicy` in [test_native_audit.m](../tests/test_native_audit.m)):
 
 | Configuration | Stage (pt) | Eye Box (pt) | Spacing (pt) | Left / Right X | Eye Y Range | Center Y | Top HUD Gap | Waveform Y Range | Max Card Top / Max H |
 |---|---|---|---|---|---|---|---|---|---|
@@ -89,10 +89,10 @@ Computed directly from `PAComputeStageLayoutMetrics` in [PAHudLayoutPolicy.h](fi
 
 ## 10. Files Changed
 
-- [PhysicalAgent/main.m](file:///Users/thismac/projects/found_iphone4s_ui_phase2/PhysicalAgent/main.m): Hybrid Instrument UI, contextual HUD lifecycle, `CALayer` waveform, expression presets, blink/expression timings, thread-safe wake visual dispatch, and landscape clearance.
-- [PhysicalAgent/PAHudLayoutPolicy.h](file:///Users/thismac/projects/found_iphone4s_ui_phase2/PhysicalAgent/PAHudLayoutPolicy.h): Pure-C HUD alpha policy (`PAComputeHudAlphas`) and stage layout calculator (`PAComputeStageLayoutMetrics`).
-- [tests/test_native_audit.m](file:///Users/thismac/projects/found_iphone4s_ui_phase2/tests/test_native_audit.m): Added `testHudLayoutAndZenPolicy` covering Zen warnings, wake onset card visibility, timeout reset, and landscape clearance.
-- [docs/UI_REDESIGN_PHASE_2.md](file:///Users/thismac/projects/found_iphone4s_ui_phase2/docs/UI_REDESIGN_PHASE_2.md): This implementation record, remediation log, and validation checklist.
+- [PhysicalAgent/main.m](../PhysicalAgent/main.m): Hybrid Instrument UI, contextual HUD lifecycle, `CALayer` waveform, expression presets, blink/expression timings, thread-safe wake visual dispatch, and landscape clearance.
+- [PhysicalAgent/PAHudLayoutPolicy.h](../PhysicalAgent/PAHudLayoutPolicy.h): Pure-C HUD alpha policy (`PAComputeHudAlphas`) and stage layout calculator (`PAComputeStageLayoutMetrics`).
+- [tests/test_native_audit.m](../tests/test_native_audit.m): Added `testHudLayoutAndZenPolicy` covering Zen warnings, wake onset card visibility, timeout reset, and landscape clearance.
+- [docs/UI_REDESIGN_PHASE_2.md](UI_REDESIGN_PHASE_2.md): This implementation record, remediation log, and validation checklist.
 
 ## 11. Audit Remediation Log
 

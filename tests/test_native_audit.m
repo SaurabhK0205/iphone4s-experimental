@@ -954,6 +954,14 @@ static void testHudLayoutAndZenPolicy(void) {
         ASSERT_TRUE(l76.thoughtCardMaxH >= 70.0f,
                     "Landscape status region retains >= 70pt max height without overlapping waveform");
 
+        PAStageLayoutMetrics smallStage = PAComputeStageLayoutMetrics(320.0f, 220.0f, 76.0f, 76.0f, 34.0f);
+        ASSERT_TRUE(smallStage.waveformToCardGap >= kPACardLandscapeGap && smallStage.thoughtCardMaxH <= 10.0f,
+                    "Small stage clamps card height to preserve waveformToCardGap >= minCardGap");
+
+        PAStageLayoutMetrics invalidStage = PAComputeStageLayoutMetrics(0.0f, 480.0f, 76.0f, 76.0f, 34.0f);
+        ASSERT_TRUE(invalidStage.eyeW == 0.0f && invalidStage.thoughtCardMaxH == 0.0f,
+                    "Invalid stage dimensions return zeroed metrics");
+
         printf("Circular Eye Layout Comparison:\n");
         printf("  Portrait 64x64 (gap 28, totalW=%.1f): leftX=%.1f rightX=%.1f eyeY=%.1f..%.1f topGap=%.1f wave=%.1f..%.1f cardMaxTop=%.1f\n",
                p64.totalW, p64.leftX, p64.rightX, p64.eyeTop, p64.eyeBottom, p64.topClearanceToHud, p64.waveformTop, p64.waveformBottom, p64.thoughtCardMaxTop);

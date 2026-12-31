@@ -3,6 +3,27 @@
 
 #include <stdbool.h>
 
+enum PAPowerStatePolicy {
+    PA_POWER_STATE_ACTIVE = 0,
+    PA_POWER_STATE_AMBIENT_IDLE = 1,
+    PA_POWER_STATE_OBSIDIAN_STANDBY = 2
+};
+
+static const float kPAStatusBarHeight = 24.0f;
+static const float kPAStatusBarPortraitTop = 14.0f;
+static const float kPAStatusBarLandscapeTop = 10.0f;
+static const float kPALandscapeEyeCenterY = 122.0f;
+static const float kPAPortraitEyeCenterRatio = 0.48f;
+static const float kPAWaveformHeight = 18.0f;
+static const float kPAWaveformPortraitGap = 22.0f;
+static const float kPAWaveformLandscapeGap = 12.0f;
+static const float kPABottomPortraitMargin = 16.0f;
+static const float kPABottomLandscapeMargin = 10.0f;
+static const float kPACardPortraitGap = 14.0f;
+static const float kPACardLandscapeGap = 10.0f;
+static const float kPAPortraitMaxCardHeight = 108.0f;
+static const float kPALandscapeMaxCardHeight = 72.0f;
+
 typedef struct {
     float statusBarAlpha;
     float thoughtCardAlpha;
@@ -49,10 +70,10 @@ static inline PAHudAlphaState PAComputeHudAlphas(int powerState,
     PAHudAlphaState out = { 0.0f, 0.0f };
     bool hasCritical = (hasCriticalBatteryWarning || hasConnectionError);
 
-    if (powerState == 2 /* MonolithPowerStateObsidianStandby */) {
+    if (powerState == PA_POWER_STATE_OBSIDIAN_STANDBY) {
         return out;
     }
-    if (powerState == 1 /* MonolithPowerStateAmbientIdle */) {
+    if (powerState == PA_POWER_STATE_AMBIENT_IDLE) {
         if (hasCritical) {
             out.statusBarAlpha = 0.60f;
             out.thoughtCardAlpha = 0.70f;
@@ -63,7 +84,7 @@ static inline PAHudAlphaState PAComputeHudAlphas(int powerState,
         return out;
     }
 
-    /* MonolithPowerStateActive */
+    /* PA_POWER_STATE_ACTIVE */
     if (zenMode) {
         if (hasCritical) {
             out.statusBarAlpha = 0.85f;
@@ -83,13 +104,18 @@ static inline PAHudAlphaState PAComputeHudAlphas(int powerState,
 /**
  * Computes non-overlapping circular eye, waveform, and bottom status metrics
  * for portrait (320x480pt) and landscape (480x320pt) stages.
+ * Invalid non-positive inputs return zeroed metrics; small stages clamp card height
+ * to zero rather than violating waveformToCardGap >= minCardGap.
  */
 static inline PAStageLayoutMetrics PAComputeStageLayoutMetrics(float stageW,
                                                                  float stageH,
                                                                  float eyeW,
                                                                  float eyeH,
                                                                  float eyeSpacing) {
-    PAStageLayoutMetrics m;
+    PAStageLayoutMetrics m = {0};
+    if (stageW <= 0.0f || stageH <= 0.0f || eyeW <= 0.0f || eyeH <= 0.0f || eyeSpacing < 0.0f) {
+        return m;
+    }
     bool isLandscape = (stageW > stageH);
     m.eyeW = eyeW;
     m.eyeH = eyeH;
@@ -98,32 +124,26 @@ static inline PAStageLayoutMetrics PAComputeStageLayoutMetrics(float stageW,
     m.leftX = (stageW - m.totalW) * 0.5f;
     m.rightX = m.leftX + eyeW + eyeSpacing;
 
-    float statusBarY = isLandscape ? 10.0f : 14.0f;
-    float statusBarH = 24.0f;
-    m.statusBarBottom = statusBarY + statusBarH;
+    float statusBarY = isLandscape ? kPAStatusBarLandscapeTop : kPAStatusBarPortraitTop;
+    m.statusBarBottom = statusBarY + kPAStatusBarHeight;
 
-    if (isLandscape) {
-        m.eyeCenterY = 122.0f;
-    } else {
-        m.eyeCenterY = stageH * 0.48f;
-    }
+    m.eyeCenterY = isLandscape ? kPALandscapeEyeCenterY : (stageH * kPAPortraitEyeCenterRatio);
     m.eyeTop = m.eyeCenterY - eyeH * 0.5f;
     m.eyeBottom = m.eyeCenterY + eyeH * 0.5f;
 
-    float waveH = 18.0f;
-    float waveGap = isLandscape ? 12.0f : 22.0f;
-    float waveCenterY = m.eyeBottom + waveGap + waveH * 0.5f;
-    m.waveformTop = waveCenterY - waveH * 0.5f;
-    m.waveformBottom = waveCenterY + waveH * 0.5f;
+    float waveGap = isLandscape ? kPAWaveformLandscapeGap : kPAWaveformPortraitGap;
+    float waveCenterY = m.eyeBottom + waveGap + kPAWaveformHeight * 0.5f;
+    m.waveformTop = waveCenterY - kPAWaveformHeight * 0.5f;
+    m.waveformBottom = waveCenterY + kPAWaveformHeight * 0.5f;
 
-    float bottomMargin = isLandscape ? 10.0f : 16.0f;
-    float minCardGap = isLandscape ? 10.0f : 14.0f;
+    float bottomMargin = isLandscape ? kPABottomLandscapeMargin : kPABottomPortraitMargin;
+    float minCardGap = isLandscape ? kPACardLandscapeGap : kPACardPortraitGap;
     m.thoughtCardBottom = stageH - bottomMargin;
     float availableCardH = m.thoughtCardBottom - (m.waveformBottom + minCardGap);
-    if (availableCardH < 44.0f) {
-        availableCardH = 44.0f;
+    if (availableCardH < 0.0f) {
+        availableCardH = 0.0f;
     }
-    float maxCap = isLandscape ? 72.0f : 108.0f;
+    float maxCap = isLandscape ? kPALandscapeMaxCardHeight : kPAPortraitMaxCardHeight;
     m.thoughtCardMaxH = (availableCardH < maxCap) ? availableCardH : maxCap;
     m.thoughtCardMaxTop = m.thoughtCardBottom - m.thoughtCardMaxH;
 

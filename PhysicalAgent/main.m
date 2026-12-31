@@ -1191,7 +1191,6 @@ typedef enum {
     NSTimer *_saccadeTimer;
     NSTimer *_pruneTimer;
     NSTimer *_reactionTimer;
-    NSTimer *_hudAutoHideTimer;
     NSUInteger _saccadeGeneration;
     NSUInteger _hudTransientGen;
     BOOL _isBlinking;
@@ -1203,7 +1202,7 @@ typedef enum {
     BOOL _hasCriticalBatteryWarning;
     BOOL _hasConnectionError;
     volatile int32_t _wakeWaveDispatchPending;
-    float _pendingWakeDBFS;
+    volatile int32_t _pendingWakeDBFSBits;
     float _speakingWavePhase;
     BOOL _reducedMotion;
     BOOL _observersAdded;
@@ -1638,11 +1637,11 @@ typedef enum {
     if (_rearFlipTimer) { [_rearFlipTimer invalidate]; _rearFlipTimer = nil; }
     if (_behaviourTickTimer) { [_behaviourTickTimer invalidate]; _behaviourTickTimer = nil; }
     if (_reactionTimer) { [_reactionTimer invalidate]; _reactionTimer = nil; }
-    if (_hudAutoHideTimer) { [_hudAutoHideTimer invalidate]; _hudAutoHideTimer = nil; }
     if (_waveTimer) { [_waveTimer invalidate]; _waveTimer = nil; }
 
     [self updateClock];
-    [self revealHudTelemetry];
+    _hudTelemetryVisible = YES;
+    [self updateHudVisibilityAnimated:NO];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(updateClock) userInfo:nil repeats:YES];
     _blinkTimer = [NSTimer scheduledTimerWithTimeInterval:3.8 target:self selector:@selector(triggerRandomBlink) userInfo:nil repeats:YES];
     _saccadeTimer = [NSTimer scheduledTimerWithTimeInterval:5.5 target:self selector:@selector(triggerMicroSaccade) userInfo:nil repeats:YES];
@@ -2121,9 +2120,13 @@ typedef enum {
 
     float batt = [UIDevice currentDevice].batteryLevel * 100.0f;
     UIDeviceBatteryState bState = [UIDevice currentDevice].batteryState;
+    BOOL edgeConnected = (_edgeClient && _edgeClient.isConnected && !_hasConnectionError);
     if (_hasConnectionError) {
         _connectionLabel.text = @"OFFLINE";
         _connectionLabel.textColor = [UIColor colorWithRed:0.890 green:0.416 blue:0.447 alpha:1.0]; // #E36A72
+    } else if (!edgeConnected) {
+        _connectionLabel.text = @"CONNECTING";
+        _connectionLabel.textColor = [UIColor colorWithRed:0.408 green:0.482 blue:0.537 alpha:1.0]; // #687B89
     } else if (bState == UIDeviceBatteryStateCharging || bState == UIDeviceBatteryStateFull) {
         _connectionLabel.text = @"USB ONLINE";
         _connectionLabel.textColor = [UIColor colorWithRed:0.263 green:0.545 blue:0.616 alpha:1.0]; // #438B9D
@@ -2423,27 +2426,13 @@ typedef enum {
     }
 }
 
-- (void)hudTelemetryAutoHideFired:(NSTimer *)timer {
-    _hudAutoHideTimer = nil;
-    _hudTelemetryVisible = NO;
-    [self updateHudVisibilityAnimated:YES];
-}
-
-- (void)scheduleHudTelemetryAutoHide {
-    // Phase 3 Visible Hybrid HUD: top telemetry remains visible at restrained alpha during idle.
-    if (_hudAutoHideTimer) {
-        [_hudAutoHideTimer invalidate];
-        _hudAutoHideTimer = nil;
-    }
-}
-
-- (void)revealHudTelemetry {
-    _hudTelemetryVisible = YES;
-    [self updateHudVisibilityAnimated:YES];
-    [self scheduleHudTelemetryAutoHide];
-}
-
 - (void)setStatusTitle:(NSString *)title subtitle:(NSString *)subtitle {
+    BOOL preserveCritical = ((_hasConnectionError && ![title isEqualToString:@"OFFLINE"]) ||
+                             (_hasCriticalBatteryWarning && ![title isEqualToString:@"Low battery"] && ![title isEqualToString:@"LOW BATTERY"] && !_hasConnectionError));
+    if (preserveCritical) {
+        [self updateHudVisibilityAnimated:YES];
+        return;
+    }
     [UIView transitionWithView:_thoughtCard duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
         if (title) {
             self->_statusTitleLabel.text = [title uppercaseString];
@@ -2562,7 +2551,8 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
 - (void)handleSingleTap:(UITapGestureRecognizer *)gesture {
     [self registerUserActivityWithReason:@"screen_touch"];
     if (!_zenMode) {
-        [self revealHudTelemetry];
+        _hudTelemetryVisible = YES;
+        [self updateHudVisibilityAnimated:YES];
     }
     if (_isRecording && _vadAutoStopEnabled && _audioRecorder && [_audioRecorder isRecording]) {
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
@@ -2765,15 +2755,8 @@ static const CGFloat kEyeLookSensitivityY = 8.0f;
     AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
     [self playSoundNamed:@"confirm"];
 
-    if (_zenMode) {
-        if (_hudAutoHideTimer) {
-            [_hudAutoHideTimer invalidate];
-            _hudAutoHideTimer = nil;
-        }
-        [self updateHudVisibilityAnimated:YES];
-    } else {
-        [self revealHudTelemetry];
-    }
+    _hudTelemetryVisible = !_zenMode;
+    [self updateHudVisibilityAnimated:YES];
 }
 
 // ========================================================
@@ -3741,7 +3724,8 @@ static const char *PAPowerStateName(MonolithPowerState state) {
             blockSelf->_eyeContainer.alpha = 1.0f;
             blockSelf->_scanlineOverlay.alpha = 1.0f;
         } completion:nil];
-        [self revealHudTelemetry];
+        _hudTelemetryVisible = YES;
+        [self updateHudVisibilityAnimated:YES];
 
         BOOL fromStandbyOrAmbient = (prevState == MonolithPowerStateObsidianStandby || prevState == MonolithPowerStateAmbientIdle);
         BOOL shouldEmitAbsence = PAWakeShouldEmitAbsenceReturn(fromStandbyOrAmbient,
@@ -3765,10 +3749,6 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateAmbientIdle) {
         // Dim via UIKit brightness and layer alpha so iOS 6.1.3 keeps touch delivery active.
-        if (_hudAutoHideTimer) {
-            [_hudAutoHideTimer invalidate];
-            _hudAutoHideTimer = nil;
-        }
         _hudTelemetryVisible = NO;
         _isWakeHearing = NO;
         float ambientBrightness = PAAmbientIdleDimmedBrightness(_activeBrightness);
@@ -3800,10 +3780,6 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [self setStatusTitle:@"Ambient idle" subtitle:@""];
         [self scheduleWakeListenerRestart:0.5];
     } else if (newState == MonolithPowerStateObsidianStandby) {
-        if (_hudAutoHideTimer) {
-            [_hudAutoHideTimer invalidate];
-            _hudAutoHideTimer = nil;
-        }
         _hudTelemetryVisible = NO;
         _isWakeHearing = NO;
         [self stopWakeListener];
@@ -4064,7 +4040,9 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [_reactionTimer invalidate];
         _reactionTimer = nil;
     }
-    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    if ([self currentConvState] != PAConvStateAwaitingUserReply) {
+        _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    }
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
@@ -4091,7 +4069,9 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         [_reactionTimer invalidate];
         _reactionTimer = nil;
     }
-    _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    if ([self currentConvState] != PAConvStateAwaitingUserReply) {
+        _reactionTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(revertToNeutral) userInfo:nil repeats:NO];
+    }
     if (_audioPlayer == player) {
         _audioPlayer.delegate = nil;
         [_audioPlayer release];
@@ -4400,14 +4380,17 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     float batt = [UIDevice currentDevice].batteryLevel;
     UIDeviceBatteryState bState = [UIDevice currentDevice].batteryState;
     if (batt >= 0.0f && batt <= 0.10f && bState == UIDeviceBatteryStateUnplugged) {
+        BOOL wasWarning = _hasCriticalBatteryWarning;
+        _hasCriticalBatteryWarning = YES;
         BOOL sameAlert = (_lastCriticalAlertType && [_lastCriticalAlertType isEqualToString:@"low_battery"]);
-        if (!sameAlert || (now - _lastCriticalAlertTime) >= 1800.0) {
+        if (!wasWarning || !sameAlert || (now - _lastCriticalAlertTime) >= 1800.0) {
             _lastCriticalAlertTime = now;
             [_lastCriticalAlertType release];
             _lastCriticalAlertType = [@"low_battery" copy];
-            _hasCriticalBatteryWarning = YES;
             [self setStatusTitle:@"Low battery" subtitle:@"Connect dock power."];
             [self setExpression:@"error" duration:0.3];
+        } else {
+            [self updateHudVisibilityAnimated:YES];
         }
     } else if (_hasCriticalBatteryWarning && (bState != UIDeviceBatteryStateUnplugged || batt > 0.10f)) {
         _hasCriticalBatteryWarning = NO;
@@ -4643,7 +4626,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         if (!path || err) {
             NSLog(@"[EdgeWS] Vision snapshot failed: %@", err ? [err localizedDescription] : @"missing_path");
             if (self->_statusSubtitleLabel) {
-                self->_statusSubtitleLabel.text = @"Camera capture failed";
+                [self setStatusTitle:nil subtitle:@"Camera capture failed"];
             }
             [self setExpression:@"neutral"];
             return;
@@ -4655,7 +4638,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     if (self->_statusSubtitleLabel) {
-                        self->_statusSubtitleLabel.text = @"Camera image read failed";
+                    [self setStatusTitle:nil subtitle:@"Camera image read failed"];
                     }
                     [self setExpression:@"neutral"];
                 });
@@ -4720,7 +4703,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (targetGen != self->_edgeSessionGen || targetClient != self->_edgeClient) return;
                     if (self->_statusSubtitleLabel) {
-                        self->_statusSubtitleLabel.text = @"Voice file read failed";
+                    [self setStatusTitle:nil subtitle:@"Voice file read failed"];
                     }
                     [self setExpression:@"neutral"];
                 });
@@ -4774,7 +4757,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         if (err || !path || size == 0) {
             NSLog(@"[EdgeWS] Voice recording failed: %@", err ? [err localizedDescription] : @"empty_recording");
             if (self->_statusSubtitleLabel) {
-                self->_statusSubtitleLabel.text = @"Voice capture failed";
+                [self setStatusTitle:nil subtitle:@"Voice capture failed"];
             }
             [self setExpression:@"neutral"];
             return;
@@ -4795,7 +4778,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         }];
     }];
     if (_isRecording) {
-        [self setStatusTitle:@"EDGE MONOLITH // LISTENING" subtitle:sub];
+        [self setStatusTitle:@"LISTENING" subtitle:sub];
     }
     return YES;
 }
@@ -4823,7 +4806,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
     NSUInteger idx = current ? [accents indexOfObject:current] : NSNotFound;
     NSString *next = (idx == NSNotFound) ? [accents objectAtIndex:0] : [accents objectAtIndex:((idx + 1) % [accents count])];
     if (![self setEdgeVoiceSpeaker:next]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -4846,7 +4829,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         return;
     }
     if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -4860,7 +4843,7 @@ static const char *PAPowerStateName(MonolithPowerState state) {
         return;
     }
     if (![self startEdgeVoiceTurnWithDuration:0.0 withVision:NO]) {
-        [self setStatusTitle:@"EDGE MONOLITH // OFFLINE" subtitle:@"Not connected to edge"];
+        [self setStatusTitle:@"OFFLINE" subtitle:@"Not connected to edge"];
     }
 }
 
@@ -5133,13 +5116,20 @@ static NSData *NewWAVFromRing(const int16_t *ring,
             }
         }
     } else {
-        _pendingWakeDBFS = dbfs;
-        if (OSAtomicCompareAndSwap32(0, 1, &_wakeWaveDispatchPending)) {
+        int32_t dbfsBits = 0;
+        memcpy(&dbfsBits, &dbfs, sizeof(dbfsBits));
+        int32_t prevBits = _pendingWakeDBFSBits;
+        while (!OSAtomicCompareAndSwap32Barrier(prevBits, dbfsBits, &_pendingWakeDBFSBits)) {
+            prevBits = _pendingWakeDBFSBits;
+        }
+        if (OSAtomicCompareAndSwap32Barrier(0, 1, &_wakeWaveDispatchPending)) {
             NSUInteger waveGen = _wakeGen;
             DeskCompanionViewController *strongSelf = [self retain];
             dispatch_async(dispatch_get_main_queue(), ^{
-                float latestDB = strongSelf->_pendingWakeDBFS;
-                OSAtomicCompareAndSwap32(1, 0, &strongSelf->_wakeWaveDispatchPending);
+                int32_t curBits = OSAtomicAdd32Barrier(0, &strongSelf->_pendingWakeDBFSBits);
+                float latestDB = -60.0f;
+                memcpy(&latestDB, &curBits, sizeof(latestDB));
+                OSAtomicCompareAndSwap32Barrier(1, 0, &strongSelf->_wakeWaveDispatchPending);
                 if (strongSelf->_wakeGen == waveGen &&
                     strongSelf->_wakeSpeechActive &&
                     !strongSelf->_wakeUtteranceInFlight) {
@@ -5283,7 +5273,7 @@ static NSData *NewWAVFromRing(const int16_t *ring,
                         (unsigned long)(++_turnCounter)];
 
     if (_statusSubtitleLabel && _powerState == MonolithPowerStateActive) {
-        _statusSubtitleLabel.text = wasAwaitingReply ? @"Processing reply..." : @"Checking wake phrase...";
+        [self setStatusTitle:nil subtitle:(wasAwaitingReply ? @"Processing reply..." : @"Checking wake phrase...")];
     }
 
     NSUInteger targetGen = _edgeSessionGen;
@@ -5598,7 +5588,7 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!finalPayload) {
                     if (blockSelf->_statusSubtitleLabel) {
-                        blockSelf->_statusSubtitleLabel.text = @"Photo encoding failed";
+                        [blockSelf setStatusTitle:nil subtitle:@"Photo encoding failed"];
                     }
                     [blockSelf setStatusTitle:@"CAPTURE // FAILED" subtitle:@"Photo encoding failed"];
                     [blockSelf playSoundNamed:@"tink"];
@@ -5751,8 +5741,14 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
     PATurnResponseGateOnReconnect(&_turnResponseGate, (uint32_t)_edgeSessionGen);
     NSLog(@"[EdgeWS] Connected to %@", client.endpointURL);
     _hasConnectionError = NO;
-    [self setStatusTitle:@"STANDBY" subtitle:@""];
+    if (!_hasCriticalBatteryWarning) {
+        if ([_currentExpression isEqualToString:@"error"]) {
+            [self setExpression:@"neutral" duration:0.22];
+        }
+        [self setStatusTitle:@"STANDBY" subtitle:@""];
+    }
     [self updateClock];
+    [self updateHudVisibilityAnimated:YES];
 }
 
 - (void)edgeWebSocket:(PAEdgeWebSocketClient *)client didDisconnectWithError:(NSError *)error {
@@ -5867,12 +5863,20 @@ static NSData *BoundedVisionJPEGData(NSData *rawData) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (weakSelf && weakSelf->_hudTransientGen == tGen) {
                 weakSelf->_hudTransientThoughtActive = NO;
-                [weakSelf updateHudVisibilityAnimated:YES];
-                if (!weakSelf->_hasConnectionError && !weakSelf->_hasCriticalBatteryWarning &&
-                    weakSelf->_powerState == MonolithPowerStateActive &&
-                    [weakSelf->_currentExpression isEqualToString:@"error"]) {
-                    [weakSelf setExpression:@"neutral"];
+                if (!weakSelf->_hasConnectionError && !weakSelf->_hasCriticalBatteryWarning) {
+                    if ([weakSelf->_statusTitleLabel.text isEqualToString:@"TURN FAILED"]) {
+                        if ([weakSelf currentConvState] == PAConvStateAwaitingUserReply) {
+                            [weakSelf setStatusTitle:@"Awaiting reply" subtitle:@"Listening for follow-up"];
+                        } else {
+                            [weakSelf setStatusTitle:@"STANDBY" subtitle:@""];
+                        }
+                    }
+                    if (weakSelf->_powerState == MonolithPowerStateActive &&
+                        [weakSelf->_currentExpression isEqualToString:@"error"]) {
+                        [weakSelf setExpression:@"neutral"];
+                    }
                 }
+                [weakSelf updateHudVisibilityAnimated:YES];
             }
         });
         [self scheduleWakeListenerRestart:0.8];

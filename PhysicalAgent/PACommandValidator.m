@@ -40,7 +40,7 @@ BOOL PAIsValidExpressionName(NSString *name) {
             @"sad_down", @"sad_looking_down", @"sad",
             @"sad_up", @"sad_looking_up", @"pleading",
             @"worried", @"focused", @"determined", @"focused_determined",
-            @"annoyed", @"surprised", @"skeptic", @"skepticism",
+            @"annoyed", @"surprised", @"skeptic", @"skepticism", @"skeptical",
             @"frustrated", @"bored", @"frustrated_bored", @"unimpressed",
             @"sleepy", @"sleepy_eyes", @"sleep", @"asleep",
             @"suspicious", @"squint",
@@ -48,6 +48,7 @@ BOOL PAIsValidExpressionName(NSString *name) {
             @"scared", @"fear",
             @"awe", @"amazement",
             @"disgust", @"curious", @"thinking", @"alert", @"confused",
+            @"listening", @"amused", @"awaiting_reply", @"error",
             @"glance_left", @"glance_right", nil];
     });
     return [allowed containsObject:[name lowercaseString]];

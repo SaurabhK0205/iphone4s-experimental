@@ -45,7 +45,7 @@ Computed via `PAComputeStageLayoutMetrics` and verified in `testHudLayoutAndZenP
 
 - **Top Telemetry (`_statusBarPill`)**: Borderless, transparent background, monospace `HH:mm` (left), `ONLINE` / `OFFLINE` / `USB ONLINE` (center), `100%` (right). Visible at `0.72` alpha during Active idle, `0.88` during active turns, `0.95` on critical warnings, `0.32` in `AmbientIdle`.
 - **Bottom Status (`_thoughtCard`)**: Borderless centered label (`STANDBY` at `0.65` alpha in Idle; `LISTENING`, `THINKING`, `SPEAKING`, `AWAITING REPLY`, `OFFLINE`, `LOW BATTERY`, `TURN FAILED` at `1.0` alpha when active/critical) with up to 2-line truncated caption beneath.
-- **Zen Mode**: Double-tap hides ordinary HUD elements (`0.0` alpha) while keeping `_hasCriticalBatteryWarning` and `_hasConnectionError` visible (`0.85`/`1.0` in Active, `0.60`/`0.70` in `AmbientIdle`).
+- **Zen Mode**: Two-finger tap hides ordinary HUD elements (`0.0` alpha) while keeping `_hasCriticalBatteryWarning` and `_hasConnectionError` visible (`0.85`/`1.0` in Active, `0.60`/`0.70` in `AmbientIdle`).
 
 ## 6. Animation Timings & Performance
 
@@ -56,10 +56,10 @@ Computed via `PAComputeStageLayoutMetrics` and verified in `testHudLayoutAndZenP
 
 ## 7. Files Changed
 
-- [PhysicalAgent/main.m](file:///Users/thismac/projects/found_iphone4s_ui_phase3/PhysicalAgent/main.m)
-- [PhysicalAgent/PAHudLayoutPolicy.h](file:///Users/thismac/projects/found_iphone4s_ui_phase3/PhysicalAgent/PAHudLayoutPolicy.h)
-- [tests/test_native_audit.m](file:///Users/thismac/projects/found_iphone4s_ui_phase3/tests/test_native_audit.m)
-- [docs/UI_REDESIGN_PHASE_3.md](file:///Users/thismac/projects/found_iphone4s_ui_phase3/docs/UI_REDESIGN_PHASE_3.md)
+- [PhysicalAgent/main.m](../PhysicalAgent/main.m)
+- [PhysicalAgent/PAHudLayoutPolicy.h](../PhysicalAgent/PAHudLayoutPolicy.h)
+- [tests/test_native_audit.m](../tests/test_native_audit.m)
+- [docs/UI_REDESIGN_PHASE_3.md](UI_REDESIGN_PHASE_3.md)
 
 ## 8. Visual Evidence (Simulated CoreGraphics Previews at 2x Retina)
 
